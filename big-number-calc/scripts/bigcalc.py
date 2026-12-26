@@ -84,7 +84,7 @@ import time
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 # --- configuration (flags override env vars override these defaults) ---
 DEFAULT_TIMEOUT = 300.0      # seconds of wall clock per run
@@ -294,6 +294,12 @@ def _peak_rss_kib():
         children = None
     if own is None and children is None:
         return None, None  # getrusage unavailable: unmeasured, not zero
+    if sys.platform == "darwin":
+        # macOS reports ru_maxrss in bytes; Linux reports KiB.
+        if own is not None:
+            own //= 1024
+        if children is not None:
+            children //= 1024
     return own or 0, children or 0
 
 
@@ -894,7 +900,12 @@ def _strong_lucas_prp(n: int) -> bool:
         if j == -1:
             break
         if j == 0:
-            return False  # D shares a factor with n: composite
+            if abs(D) % n == 0:
+                # D is a multiple of n: no evidence either way.
+                # Move on to the next D instead of calling it composite.
+                pass
+            else:
+                return False  # D shares a proper factor with n: composite
         D = -D - 2 if D > 0 else -D + 2
         if abs(D) > 10000:
             return False
@@ -1224,19 +1235,29 @@ def verify_command(name, args, results):
             return "n = 1 (no factors)"
         fac_s = str(results[0][1])
         prod = 1
+        proven = True  # every factor below the deterministic limit?
         for part in fac_s.split(" * "):
             if "^" in part:
                 p, e = part.split("^")
                 prod *= int(p) ** int(e)
-                if not _is_prime(int(p)):
+                if not _is_prime(int(p)) or not _baillie_psw(int(p)):
                     _verify_fail(f"factor {p} is not prime")
+                if int(p) >= _MR_DETERMINISTIC_LIMIT:
+                    proven = False
             else:
                 prod *= int(part)
-                if not _is_prime(int(part)):
+                if not _is_prime(int(part)) or not _baillie_psw(int(part)):
                     _verify_fail(f"factor {part} is not prime")
+                if int(part) >= _MR_DETERMINISTIC_LIMIT:
+                    proven = False
         if prod != n:
             _verify_fail("factors do not multiply to N")
-        return "factors multiply to N; all factors prime"
+        if proven:
+            return ("factors multiply to N; all factors proven prime "
+                    "(deterministic Miller-Rabin)")
+        return ("factors multiply to N; all factors pass Miller-Rabin "
+                "(13 bases) + Baillie-PSW "
+                "(proven prime below 3.3e24; probable prime above)")
 
     if name == "phi":
         n = args[0]
@@ -3316,7 +3337,9 @@ def main(argv=None):
                             "n/a (not measured on this platform)"))
         else:
             peak = max(own, children)
-            display.append(("peak memory", f"{peak / 1024:.1f} MiB"))
+            display.append(("peak memory",
+                            f"{peak / 1024:.1f} MiB "
+                            "(largest single process)"))
     if receipt_path:
         try:
             _write_receipt(receipt_path, rest, core)

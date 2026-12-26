@@ -157,7 +157,7 @@ Numeric arguments can be expressions too (e.g. `factor 2^64-1`, `isqrt 10^100`, 
 - `--full` — print very long values in full.
 - `--out <file>` — save the exact full value(s) to a file.
 - `--verify` — also run the expensive full re-computation checks (product-tree recomputation for `fact`, matrix exponentiation for `fib`, binary exponentiation for `pow`, factorial-ratio for `comb` when n ≤ 10000). Off by default; the cheap always-on checks still run.
-- `--stats` — append `elapsed` (wall-clock seconds) and `peak memory` (MiB, this process + waited-for workers) rows to the output.
+- `--stats` — append `elapsed` (wall-clock seconds) and `peak memory` (MiB, largest single process — not the sum of all processes) rows to the output.
 - `--timeout <seconds>` — wall-clock limit per run (default 300; env `BIGCALC_TIMEOUT`). A run that exceeds it fails with `time limit exceeded`.
 - `--max-digits <N>` — cap on the digit count of any computed integer result (default 10,000,000; env `BIGCALC_MAX_DIGITS`). Estimated digit counts are checked before computing where feasible, so an over-cap request fails fast without computing.
 - `--prec <N>` — significant digits for Decimal results (default 50, max 1000; env `BIGCALC_PREC`).
@@ -183,7 +183,7 @@ Every result carries a `verified:` row naming the independent check that was run
 | `isprime` | Baillie-PSW cross-check (strong Miller-Rabin base 2 + strong Lucas) | — |
 | `trail0` | (n − s₅(n))/4, an independent form of Legendre's formula | — |
 | `bitlen` | bit length brackets the value (signed width for negatives) | — |
-| `factor` | factors multiply to N; all factors prime | — |
+| `factor` | factors multiply to N; all factors pass Miller-Rabin (13 bases) + Baillie-PSW — proven prime below 3.3×10²⁴, probable prime above | — |
 | `phi` | Euler product formula n·∏(1−1/p) | — |
 | `isqrt` / `icbrt` | r² ≤ n < (r+1)² / r³ ≤ n < (r+1)³ | — |
 | `fib` | F(n) mod 97/89/101 via matrix exponentiation + Cassini's identity F(n+1)·F(n−1) − F(n)² = (−1)^n (from the cached pair when available) | matrix-exponentiation recomputation |
@@ -215,12 +215,18 @@ Every result carries a `verified:` row naming the independent check that was run
 | `dexp` / `dln` | ln(exp(x)) = x / exp(ln(x)) = x | — |
 
 When no check applies (e.g. a check would need the full value materialized, or the table is too large), the row says `skipped: ...` and names the reason. The shared factorization used by `factor`/`phi`/`mobius`/`carmichael` is itself verified at the source (product equals N, every factor prime) before it is used or cached.
+### Guarantee scope — what is proven, what is probable
+
+- **Primality**: Miller-Rabin with 13 bases (2–41) is deterministic below 3,317,044,064,679,887,385,961,981 (≈3.3×10²⁴). Above that it is a strong probable-prime test, cross-checked by Baillie-PSW (no known counterexamples, but not a proof). Factors of `factor` results are proven prime only below the bound; above it they are probable primes that passed both tests. No primality proof (e.g. an ECPP certificate) is implemented.
+- **Everything else** in the table is exact integer arithmetic: a check that passes means the result satisfies the stated identity exactly (factors multiply to N, a·inv ≡ 1 mod m, x² − Dy² = 1).
+- **Decimals** are correctly rounded to the requested significant digits (10 guard digits); `pi` is cross-checked against Machin's formula.
+
 
 ## Time and memory limits
 
 - **Timeout**: 300 seconds of wall clock per run by default (`--timeout <seconds>` or `BIGCALC_TIMEOUT`). It covers the whole run, including parallel workers and `--verify` re-computation. All documented examples pass with the default.
 - **Output-size limit**: 10,000,000 digits by default (`--max-digits <N>` or `BIGCALC_MAX_DIGITS`). Estimated digit counts are checked before computing where feasible (factorial/power via logarithms); a request over the cap fails with a clean error naming the limit instead of computing.
-- **Stats**: `--stats` appends `elapsed` and `peak memory` (MiB) rows, measured with `time.perf_counter` and `resource.getrusage` (this process plus waited-for workers). On platforms without the `resource` module (Windows), peak memory reports n/a (unmeasured, not zero).
+- **Stats**: `--stats` appends `elapsed` and `peak memory` (MiB) rows, measured with `time.perf_counter` and `resource.getrusage`. It is the largest single process peak (the parent or one worker), not the sum of all processes; on macOS the byte unit is converted to KiB first. On platforms without the `resource` module (Windows), peak memory reports n/a (unmeasured, not zero).
 - **Platforms**: the script also runs on Windows. The `resource` import is guarded, the SIGALRM timeout is skipped where unavailable (the run proceeds without a timer), and parallel workers fall back to serial where `fork` is unavailable.
 
 ## Rational numbers and high-precision decimals
@@ -240,7 +246,7 @@ Stdlib only (`fractions.Fraction`, `decimal.Decimal`); no floats are used for re
 
 ## Adaptive parallel processing
 
-The script switches between serial and parallel automatically, by problem size and `os.cpu_count()`. Small inputs stay serial (pool startup and pickling big ints cost more than the computation); large inputs use workers. Stdlib `multiprocessing` only (fork on Unix; Windows has no fork, so it falls back to serial there). If worker creation fails, it falls back to serial and logs it. Results are identical regardless of worker count (order-independent combining, e.g. product trees). The timeout applies to the whole run; the memory limit accounts for all workers (peak memory reports this process plus waited-for workers).
+The script switches between serial and parallel automatically, by problem size and `os.cpu_count()`. Small inputs stay serial (pool startup and pickling big ints cost more than the computation); large inputs use workers. Stdlib `multiprocessing` only (fork on Unix; Windows has no fork, so it falls back to serial there). If worker creation fails, it falls back to serial and logs it. Results are identical regardless of worker count (order-independent combining, e.g. product trees). The timeout applies to the whole run; the memory limit accounts for all workers (peak memory is the largest single process, not a sum).
 
 | Command | Parallelized | Threshold |
 | --- | --- | --- |
@@ -284,3 +290,7 @@ There is no mathematical limit on digit count (Python arbitrary precision). The 
 - For values over 200 digits, do not paste the full value; lead with digit count and scientific notation, and save the full value with `--out` to hand over as a file.
 - When asked what a formula means (e.g. "what is the 64-bit max?"), show both the formula (2^64-1) and the value.
 - Answer in the user's language.
+
+## Tests
+
+`tests/verify_bigcalc.py` (85 checks) and `tests/verify_new_features.py` (85 checks) run the documented examples and the newer features against the script. Run them from the skill directory as `python3 tests/verify_bigcalc.py scripts/bigcalc.py`.
