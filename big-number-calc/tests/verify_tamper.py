@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Tamper tests for bigcalc.py: systematically corrupt one result field
+per command and assert verify_command catches it.
+
+Usage: verify_tamper.py <path-to-bigcalc.py>
+
+Method: call the wrapped cmd_* (which computes and verifies the correct
+result), strip the trailing ("verified", ...) row, mutate one field,
+then call verify_command directly.
+
+- check_caught: the tamper MUST raise ValueError (the verifier's job).
+- check_gap: the verifier legitimately cannot catch this tamper; the
+  case is recorded with its reason, never forced to pass. A gap that
+  later gets fixed must move to check_caught (it will fail loudly here
+  if it starts raising).
+- check_skip: the verifier returns a "skipped:" string by design for
+  inputs too large for its check; the skip itself is pinned here.
+
+Stdlib only, deterministic, no network. Small inputs only, so the
+whole suite runs in well under a minute.
+"""
+import contextlib
+import importlib.util
+import os
+import sys
+import tempfile
+from decimal import Decimal, localcontext
+from fractions import Fraction
+
+
+def _dec_add(v, delta):
+    """Add delta to a Decimal in a 60-digit context, so only the
+    intended digits change (the default 28-digit context would
+    truncate the value to 28 digits)."""
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return v + Decimal(delta)
+
+TMPDIR = tempfile.mkdtemp(prefix="bigcalc-tamper-")
+os.environ["BIGCALC_CACHE_DIR"] = TMPDIR
+
+SCRIPT = sys.argv[1]
+PASS = FAIL = 0
+FAILURES = []
+GAPS = []
+
+
+def load(path):
+    spec = importlib.util.spec_from_file_location("bigcalc_tamper", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+m = load(SCRIPT)
+
+
+@contextlib.contextmanager
+def flags(**kw):
+    old = {k: getattr(m, k) for k in kw}
+    for k, v in kw.items():
+        setattr(m, k, v)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(m, k, v)
+
+
+def raw(cmd, *args):
+    """Run a cmd_* (wrapped: computes + verifies) and return the
+    results without the trailing verified row."""
+    results = list(getattr(m, f"cmd_{cmd}")(*args))
+    if results and results[-1][0] == "verified":
+        results = results[:-1]
+    return results
+
+
+def mut(results, row, fn):
+    out = list(results)
+    label, val = out[row]
+    out[row] = (label, fn(val))
+    return out
+
+
+def check_caught(name, vname, args, results):
+    global PASS, FAIL
+    try:
+        m.verify_command(vname, args, results)
+    except ValueError as e:
+        PASS += 1
+        print(f"pass {name} (caught: {e})")
+        return
+    FAIL += 1
+    FAILURES.append(f"{name}: NOT caught")
+    print(f"FAIL {name}: tamper was NOT caught")
+
+
+def check_gap(name, vname, args, results, reason):
+    global PASS, FAIL
+    try:
+        r = m.verify_command(vname, args, results)
+    except ValueError as e:
+        FAIL += 1
+        FAILURES.append(f"{name}: gap case unexpectedly caught: {e}")
+        print(f"FAIL {name}: gap case was caught (move it to check_caught)")
+        return
+    PASS += 1
+    GAPS.append(f"{name}: {reason} (verify returned {r!r})")
+    print(f"pass {name} (known gap recorded)")
+
+
+def check_skip(name, vname, args, results, expect="skipped:"):
+    global PASS, FAIL
+    try:
+        r = m.verify_command(vname, args, results)
+    except ValueError as e:
+        FAIL += 1
+        FAILURES.append(f"{name}: raised instead of skipping: {e}")
+        print(f"FAIL {name}: raised instead of skipping")
+        return
+    if r is not None and expect in r:
+        PASS += 1
+        print(f"pass {name} (skipped as designed: {r})")
+    else:
+        FAIL += 1
+        FAILURES.append(f"{name}: expected skip, got {r!r}")
+        print(f"FAIL {name}: expected skip, got {r!r}")
+
+
+# ---- the 9 ad-hoc patterns, folded in (marked [ad-hoc]) ----
+
+# bits: all four rows feed the identities
+r = raw("bits", 128)
+check_caught("bits umax+1", "bits", (128,), mut(r, 1, lambda v: v + 1))
+check_caught("bits smax+1", "bits", (128,), mut(r, 2, lambda v: v + 1))
+check_caught("bits smin+1", "bits", (128,), mut(r, 3, lambda v: v + 1))
+check_caught("bits 2^N+1", "bits", (128,), mut(r, 0, lambda v: v + 1))
+
+# pow: mod 97/89 spot check + digit estimate
+r = raw("pow", 2, 100)
+check_caught("pow +1", "pow", (2, 100), mut(r, 0, lambda v: v + 1))
+check_gap("pow +8633 (97*89)", "pow", (2, 100), mut(r, 0, lambda v: v + 8633),
+          "mod-preserving tamper: a spot check with fixed moduli cannot "
+          "catch a tamper that preserves all checked residues; only the "
+          "--verify full recomputation catches it")
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("pow +8633 (--verify)", "pow", (2, 100),
+                 mut(r, 0, lambda v: v + 8633))
+
+# fact: lgamma digit count + Legendre trailing zeros
+r = raw("fact", 100)
+check_caught("fact +1 [ad-hoc]", "fact", (100,), mut(r, 0, lambda v: v + 1))
+check_gap("fact +10^24", "fact", (100,), mut(r, 0, lambda v: v + 10 ** 24),
+          "preserves both the digit count and the 24 trailing zeros, so "
+          "both cheap checks pass; only the --verify product-tree "
+          "recomputation catches it")
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("fact +10^24 (--verify)", "fact", (100,),
+                 mut(r, 0, lambda v: v + 10 ** 24))
+
+# comb: C(n,k) mod 97 via Lucas
+r = raw("comb", 100, 50)
+check_caught("comb +1", "comb", (100, 50), mut(r, 0, lambda v: v + 1))
+check_gap("comb +97", "comb", (100, 50), mut(r, 0, lambda v: v + 97),
+          "mod-97 spot check; a +97 tamper preserves the residue; only "
+          "the --verify factorial-ratio recomputation catches it")
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("comb +97 (--verify)", "comb", (100, 50),
+                 mut(r, 0, lambda v: v + 97))
+
+# perm: P(n,k) mod 1009 via direct product (no --verify extra exists)
+r = raw("perm", 100, 5)
+check_caught("perm +1", "perm", (100, 5), mut(r, 0, lambda v: v + 1))
+check_gap("perm +1009", "perm", (100, 5), mut(r, 0, lambda v: v + 1009),
+          "mod-1009 spot check; a +1009 tamper preserves the residue and "
+          "there is no --verify recomputation for perm")
+
+# gcd: divides both inputs, cofactors coprime (exact)
+r = raw("gcd", 12, 18)
+check_caught("gcd 6->7", "gcd", (12, 18), mut(r, 0, lambda v: 7))
+check_caught("gcd 6->3 (cofactors not coprime)", "gcd", (12, 18),
+             mut(r, 0, lambda v: 3))
+
+# lcm: divisible by both, equals a*b/gcd (exact)
+r = raw("lcm", 12, 18)
+check_caught("lcm +1", "lcm", (12, 18), mut(r, 0, lambda v: v + 1))
+check_caught("lcm 36->72", "lcm", (12, 18), mut(r, 0, lambda v: 72))
+
+# modpow: independent binary exponentiation (exact)
+r = raw("modpow", 2, 1000000, 1000000007)
+check_caught("modpow wrong value [ad-hoc]", "modpow",
+             (2, 1000000, 1000000007), mut(r, 0, lambda v: v + 1))
+
+# isprime: Baillie-PSW cross-check (both label directions)
+r = raw("isprime", 104730)
+check_caught("isprime 104730 flipped to prime [ad-hoc]", "isprime",
+             (104730,), mut(r, 0, lambda v: "prime"))
+r = raw("isprime", 104729)
+check_caught("isprime 104729 flipped to composite", "isprime",
+             (104729,), mut(r, 0, lambda v: "composite"))
+check_caught("isprime method row tampered", "isprime", (104729,),
+             mut(r, 1, lambda v: "probable prime (Miller-Rabin, 13 bases)"))
+
+# trail0: (n - s_5(n))/4 (exact)
+r = raw("trail0", 100)
+check_caught("trail0 +1", "trail0", (100,), mut(r, 0, lambda v: v + 1))
+
+# bitlen: bit length brackets the value; bytes/fits rows are derived
+r = raw("bitlen", "2^64-1")
+check_caught("bitlen 64->65 bits", "bitlen", ("2^64-1",),
+             mut(r, 0, lambda v: "65 bits"))
+check_caught("bitlen bytes row tampered", "bitlen", ("2^64-1",),
+             mut(r, 1, lambda v: "9 bytes"))
+check_caught("bitlen fits row tampered", "bitlen", ("2^64-1",),
+             mut(r, 2, lambda v: v.replace("64-bit", "32-bit")))
+
+# factor: product + per-factor primality; derived rows too
+r = raw("factor", 360)
+check_caught("factor wrong prime 5->7", "factor", (360,),
+             mut(r, 0, lambda v: v.replace(" * 5", " * 7")))
+check_caught("factor composite factor 25", "factor", (360,),
+             mut(r, 0, lambda v: v.replace(" * 5", " * 25")))
+check_caught("factor divisors row tampered", "factor", (360,),
+             mut(r, 1, lambda v: v + 1))
+check_caught("factor divisor-sum row tampered", "factor", (360,),
+             mut(r, 2, lambda v: v + 1))
+check_caught("factor phi row tampered", "factor", (360,),
+             mut(r, 3, lambda v: v + 1))
+r = raw("factor", 1)
+check_caught("factor(1) divisors row tampered", "factor", (1,),
+             mut(r, 1, lambda v: v + 1))
+BIG = 2 * 3317044064679887385962123  # 2 x smallest prime above the MR bound
+r = raw("factor", BIG)
+check_caught("factor above-bound composite factor", "factor", (BIG,),
+             mut(r, 0, lambda v: v.replace("3317044064679887385962123",
+                                           "3317044064679887385962125")))
+
+# phi: Euler product recomputation (exact)
+r = raw("phi", 360)
+check_caught("phi +1", "phi", (360,), mut(r, 0, lambda v: v + 1))
+
+# isqrt / icbrt: bracketing + exact flag
+r = raw("isqrt", 10 ** 100)
+check_caught("isqrt +1", "isqrt", (10 ** 100,), mut(r, 0, lambda v: v + 1))
+check_caught("isqrt exact flag flipped", "isqrt", (10 ** 100,),
+             mut(r, 1, lambda v: "no"))
+r = raw("isqrt", 10 ** 100 + 1)
+check_caught("isqrt non-exact flag flipped", "isqrt", (10 ** 100 + 1,),
+             mut(r, 1, lambda v: "yes"))
+r = raw("icbrt", 27)
+check_caught("icbrt +1", "icbrt", (27,), mut(r, 0, lambda v: v + 1))
+check_caught("icbrt exact flag flipped", "icbrt", (27,),
+             mut(r, 1, lambda v: "no"))
+
+# fib: mod 97/89/101 via matrix exponentiation + Cassini (cache on)
+r = raw("fib", 100)
+check_caught("fib +1 [ad-hoc]", "fib", (100,), mut(r, 0, lambda v: v + 1))
+check_caught("fib -1 [ad-hoc]", "fib", (100,), mut(r, 0, lambda v: v - 1))
+check_caught("fib +871933 (mod-preserving, Cassini) [ad-hoc]", "fib",
+             (100,), mut(r, 0, lambda v: v + 871933))
+r = raw("fib", 1000)
+check_caught("fib(1000) +1 [ad-hoc]", "fib", (1000,),
+             mut(r, 0, lambda v: v + 1))
+with flags(CFG_NO_CACHE=True):
+    r = raw("fib", 100)
+    check_gap("fib +871933 (--no-cache, no --verify)", "fib", (100,),
+              mut(r, 0, lambda v: v + 871933),
+              "preserves mod 97/89/101, and with the cache off there is "
+              "no cached pair for Cassini and no --verify recomputation")
+with flags(CFG_NO_CACHE=True, CFG_VERIFY_EXTRA=True):
+    r = raw("fib", 100)
+    check_caught("fib +871933 (--no-cache, --verify)", "fib", (100,),
+                 mut(r, 0, lambda v: v + 871933))
+
+# modinv: a*inv == 1 mod m (exact)
+r = raw("modinv", 3, 11)
+check_caught("modinv wrong value [ad-hoc]", "modinv", (3, 11),
+             mut(r, 0, lambda v: v + 1))
+
+# egcd: Ax + By == gcd (exact)
+r = raw("egcd", 1071, 462)
+check_caught("egcd wrong x [ad-hoc]", "egcd", (1071, 462),
+             mut(r, 1, lambda v: v + 1))
+check_caught("egcd wrong y", "egcd", (1071, 462),
+             mut(r, 2, lambda v: v + 1))
+check_caught("egcd wrong gcd", "egcd", (1071, 462),
+             mut(r, 0, lambda v: v + 1))
+
+# digits: logarithmic estimate / exact recount
+r = raw("digits", "2^1000000")
+check_caught("digits 301030->301031", "digits", ("2^1000000",),
+             mut(r, 0, lambda v: "301031"))
+r = raw("digits", "7-2")
+check_caught("digits recount path 1->2", "digits", ("7-2",),
+             mut(r, 0, lambda v: "2"))
+
+# digitsum: digit sum mod 9 + digital root
+r = raw("digitsum", 12345)
+check_caught("digitsum +1", "digitsum", (12345,),
+             mut(r, 0, lambda v: v + 1))
+check_caught("digitsum digital-root row tampered", "digitsum", (12345,),
+             mut(r, 1, lambda v: v + 1))
+
+# tobase / frombase: round-trip (exact)
+r = raw("tobase", 255, 16)
+check_caught("tobase FF->FE", "tobase", (255, 16),
+             mut(r, 0, lambda v: "FE"))
+r = raw("frombase", "ff", 16)
+check_caught("frombase 255->254", "frombase", ("ff", 16),
+             mut(r, 0, lambda v: v - 1))
+
+# catalan: mod 97 via Lucas
+r = raw("catalan", 10)
+check_caught("catalan +1", "catalan", (10,), mut(r, 0, lambda v: v + 1))
+check_gap("catalan +97", "catalan", (10,), mut(r, 0, lambda v: v + 97),
+          "mod-97 spot check; a +97 tamper preserves the residue and "
+          "there is no --verify recomputation for catalan")
+
+# bernoulli: denominator via von Staudt-Clausen only
+r = raw("bernoulli", 12)
+check_caught("bernoulli denominator tampered", "bernoulli", (12,),
+             mut(r, 0, lambda v: "-691/2731"))
+check_gap("bernoulli numerator tampered", "bernoulli", (12,),
+          mut(r, 0, lambda v: "2039/2730"),
+          "the verifier checks only the denominator (von Staudt-"
+          "Clausen); the numerator has no independent check")
+r = raw("bernoulli", 3)
+check_caught("bernoulli odd B_3 must be 0", "bernoulli", (3,),
+             mut(r, 0, lambda v: 1))
+
+# faulhaber: direct summation (n <= 1000); skipped above
+r = raw("faulhaber", 10, 3)
+check_caught("faulhaber +1", "faulhaber", (10, 3),
+             mut(r, 0, lambda v: v + 1))
+r = raw("faulhaber", 2000, 3)
+check_skip("faulhaber n>1000 skipped", "faulhaber", (2000, 3),
+           mut(r, 0, lambda v: v + 1))
+
+# stirling2: mod 97 via the recurrence; skipped when n*k > 500000
+r = raw("stirling2", 10, 3)
+check_caught("stirling2 +1", "stirling2", (10, 3),
+             mut(r, 0, lambda v: v + 1))
+check_gap("stirling2 +97", "stirling2", (10, 3),
+          mut(r, 0, lambda v: v + 97),
+          "mod-97 spot check; a +97 tamper preserves the residue and "
+          "there is no --verify recomputation for stirling2")
+r = raw("stirling2", 1000, 600)
+check_skip("stirling2 n*k>500000 skipped", "stirling2", (1000, 600),
+           mut(r, 0, lambda v: v + 1))
+
+# stirling1: mod 97 via the recurrence
+r = raw("stirling1", 5, 2)
+check_caught("stirling1 +1", "stirling1", (5, 2),
+             mut(r, 0, lambda v: v + 1))
+check_gap("stirling1 +97", "stirling1", (5, 2),
+          mut(r, 0, lambda v: v + 97),
+          "mod-97 spot check; a +97 tamper preserves the residue and "
+          "there is no --verify recomputation for stirling1")
+
+# partition: mod 97 via the pentagonal recurrence; skipped when n > 2000
+r = raw("partition", 100)
+check_caught("partition +1", "partition", (100,),
+             mut(r, 0, lambda v: v + 1))
+check_gap("partition +97", "partition", (100,),
+          mut(r, 0, lambda v: v + 97),
+          "mod-97 spot check; a +97 tamper preserves the residue and "
+          "there is no --verify recomputation for partition")
+r = raw("partition", 3000)
+check_skip("partition n>2000 skipped", "partition", (3000,),
+           mut(r, 0, lambda v: v + 1))
+
+# bell: mod 97 via the Bell triangle; skipped when n > 500
+r = raw("bell", 10)
+check_caught("bell +1", "bell", (10,), mut(r, 0, lambda v: v + 1))
+check_gap("bell +97", "bell", (10,), mut(r, 0, lambda v: v + 97),
+          "mod-97 spot check; a +97 tamper preserves the residue and "
+          "there is no --verify recomputation for bell")
+r = raw("bell", 501)
+check_skip("bell n>500 skipped", "bell", (501,),
+           mut(r, 0, lambda v: v + 1))
+
+# harmonic: direct sum (n < 10) / Euler-Maclaurin approximation (n >= 10)
+r = raw("harmonic", 5)
+check_caught("harmonic direct sum tampered", "harmonic", (5,),
+             mut(r, 0, lambda v: "137/61"))
+r = raw("harmonic", 10)
+check_caught("harmonic approximation tampered", "harmonic", (10,),
+             mut(r, 0, lambda v: "7382/2520"))
+r = raw("harmonic", 100)
+_h100 = Fraction(r[0][1])
+check_gap("harmonic(100) numerator +1", "harmonic", (100,),
+          mut(r, 0, lambda v: Fraction(_h100.numerator + 1,
+                                       _h100.denominator)),
+          "the n >= 10 check is an approximation with 1e-6 tolerance; a "
+          "tamper that moves the value by far less is not caught")
+
+# mobius: re-derived from the verified factorization (exact)
+r = raw("mobius", 30)
+check_caught("mobius -1->1", "mobius", (30,), mut(r, 0, lambda v: 1))
+r = raw("mobius", 12)
+check_caught("mobius 0->1", "mobius", (12,), mut(r, 0, lambda v: 1))
+
+# primorial: product mod 97 via an independent sieve; skipped n > 100000
+r = raw("primorial", 10)
+check_caught("primorial +1", "primorial", (10,),
+             mut(r, 0, lambda v: v + 1))
+check_gap("primorial +97", "primorial", (10,), mut(r, 0, lambda v: v + 97),
+          "mod-97 spot check; a +97 tamper preserves the residue and "
+          "there is no --verify recomputation for primorial")
+r = raw("primorial", 100001)
+check_skip("primorial n>100000 skipped", "primorial", (100001,),
+           mut(r, 0, lambda v: v + 1))
+
+# legendre / jacobi: independent-symbol cross-checks (exact)
+r = raw("legendre", 2, 7)
+check_caught("legendre 1->-1", "legendre", (2, 7),
+             mut(r, 0, lambda v: -1))
+r = raw("jacobi", 2, 15)
+check_caught("jacobi 1->-1 (composite n)", "jacobi", (2, 15),
+             mut(r, 0, lambda v: -1))
+r = raw("jacobi", 2, 7)
+check_caught("jacobi 1->-1 (prime n)", "jacobi", (2, 7),
+             mut(r, 0, lambda v: -1))
+r = raw("jacobi", 2, 3000000000003)
+check_skip("jacobi n>=10^12 skipped", "jacobi", (2, 3000000000003),
+           mut(r, 0, lambda v: v + 1))
+
+# pell: x^2 - D*y^2 == 1 (exact)
+r = raw("pell", 61)
+check_caught("pell x+1", "pell", (61,), mut(r, 0, lambda v: v + 1))
+check_caught("pell y+1", "pell", (61,), mut(r, 1, lambda v: v + 1))
+
+# tonelli: x^2 == n (mod p), smallest root / Euler criterion
+r = raw("tonelli", 2, 7)
+check_caught("tonelli 3->2 (wrong root)", "tonelli", (2, 7),
+             mut(r, 0, lambda v: 2))
+check_caught("tonelli 3->4 (not smallest)", "tonelli", (2, 7),
+             mut(r, 0, lambda v: 4))
+check_caught("tonelli root->no solution", "tonelli", (2, 7),
+             mut(r, 0, lambda v: "no solution"))
+r = raw("tonelli", 3, 7)
+check_caught("tonelli no-solution->root", "tonelli", (3, 7),
+             mut(r, 0, lambda v: 3))
+
+# lucas: direct binomial (n < 10000) / symmetry (n >= 10000)
+r = raw("lucas", 1000, 500, 7)
+check_caught("lucas +1 (direct)", "lucas", (1000, 500, 7),
+             mut(r, 0, lambda v: v + 1))
+r = raw("lucas", 20000, 5000, 7)
+check_caught("lucas +1 (symmetry)", "lucas", (20000, 5000, 7),
+             mut(r, 0, lambda v: v + 1))
+r = raw("lucas", 20000, 10000, 7)
+# k == n-k: the symmetry branch recomputes _lucas(n, k, p) itself, so
+# the tamper still mismatches (same-algorithm recomputation, not an
+# independent check, but it catches tampers).
+check_caught("lucas +1 (k==n-k symmetry)", "lucas", (20000, 10000, 7),
+             mut(r, 0, lambda v: v + 1))
+
+# carmichael: a^lambda == 1 for small coprime a (one-directional)
+r = raw("carmichael", 561)
+check_caught("carmichael +1", "carmichael", (561,),
+             mut(r, 0, lambda v: v + 1))
+check_caught("carmichael ->0", "carmichael", (561,),
+             mut(r, 0, lambda v: 0))
+check_gap("carmichael ->160 (multiple of lambda)", "carmichael", (561,),
+          mut(r, 0, lambda v: 160),
+          "a^lambda == 1 is necessary, not sufficient: any multiple of "
+          "the true lambda also satisfies it, so the check cannot "
+          "prove minimality")
+
+# expr: mod 97/89 re-evaluation (+, -, *, ** only)
+r = raw("expr", "2^10+3")
+check_caught("expr +1", "expr", ("2^10+3",), mut(r, 0, lambda v: v + 1))
+check_gap("expr +8633 (97*89)", "expr", ("2^10+3",),
+          mut(r, 0, lambda v: v + 8633),
+          "mod-preserving tamper; no --verify recomputation exists "
+          "for expr")
+r = raw("expr", "100//3")
+check_gap("expr 100//3 (no check)", "expr", ("100//3",),
+          mut(r, 0, lambda v: v + 1),
+          "_eval_mod supports only +, -, *, **, so // has no "
+          "verification at all")
+r = raw("expr", "fib(10)+1")
+check_gap("expr fib(10)+1 (no check)", "expr", ("fib(10)+1",),
+          mut(r, 0, lambda v: v + 1),
+          "_eval_mod supports only +, -, *, **, so function calls "
+          "have no verification at all")
+
+# frac / rationals: value x den == num, reduced; digits row too
+r = raw("frac", 12, 18)
+check_caught("frac 2/3->3/4", "frac", (12, 18),
+             mut(r, 0, lambda v: Fraction(3, 4)))
+check_caught("frac digits row tampered", "frac", (12, 18),
+             mut(r, 1, lambda v: v + 1))
+for _cmd, _a1, _a2, _bad in (
+        ("radd", "3/4", "1/2", Fraction(3, 2)),
+        ("rsub", "3/4", "1/2", Fraction(1, 2)),
+        ("rmul", "3/4", "1/2", Fraction(1, 2)),
+        ("rdiv", "3/4", "1/2", Fraction(1, 1))):
+    r = raw(_cmd, _a1, _a2)
+    check_caught(f"{_cmd} wrong value", _cmd, (_a1, _a2),
+                 mut(r, 0, lambda v: _bad))
+    check_caught(f"{_cmd} digits row tampered", _cmd, (_a1, _a2),
+                 mut(r, 1, lambda v: v + 1))
+
+# decimals: tolerance 10^-(prec-2); digits row must equal precision
+for _cmd, _arg, _last in (("dsqrt", "2", "1e-49"), ("pi", None, "1e-49"),
+                          ("e", None, "1e-49"), ("dexp", "1", "1e-49"),
+                          ("dln", "2", "1e-50")):
+    _args = () if _arg is None else (_arg,)
+    r = raw(_cmd, *_args)
+    check_caught(f"{_cmd} +1e-9", _cmd, _args,
+                 mut(r, 0, lambda v: _dec_add(v, "1e-9")))
+    check_gap(f"{_cmd} last-digit tamper", _cmd, _args,
+              mut(r, 0, lambda v: _dec_add(v, _last)),
+              "the decimal checks use a 10^-(prec-2) tolerance, so a "
+              "tamper in the last ~2 significant digits is not caught")
+    check_caught(f"{_cmd} digits row tampered", _cmd, _args,
+                 mut(r, 1, lambda v: v + 1))
+
+print(f"\n==== {PASS} passed, {FAIL} failed ====")
+if GAPS:
+    print(f"KNOWN GAPS ({len(GAPS)}):")
+    for g in GAPS:
+        print(f" - {g}")
+if FAILURES:
+    print("FAILURES:")
+    for f in FAILURES:
+        print(f" - {f}")
+sys.exit(1 if FAIL else 0)

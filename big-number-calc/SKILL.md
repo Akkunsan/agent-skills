@@ -293,4 +293,4 @@ There is no mathematical limit on digit count (Python arbitrary precision). The 
 
 ## Tests
 
-`tests/verify_bigcalc.py` (85 checks) and `tests/verify_new_features.py` (85 checks) run the documented examples and the newer features against the script. Run them from the skill directory as `python3 tests/verify_bigcalc.py scripts/bigcalc.py`.
+`tests/verify_bigcalc.py` (97 checks), `tests/verify_new_features.py` (85 checks), and `tests/verify_tamper.py` (127 checks) run the documented examples, the newer features, and systematic intentional-corruption tests against the script — 309 checks in total. `verify_tamper.py` corrupts one result field per command and asserts the verifier catches it; cases the verifier legitimately cannot catch (e.g. a tamper that preserves every checked residue) are recorded in its output as known gaps with the reason, never forced to pass. Run them from the skill directory as `python3 tests/verify_bigcalc.py scripts/bigcalc.py`.

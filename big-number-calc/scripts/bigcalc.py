@@ -84,7 +84,7 @@ import time
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 
 # --- configuration (flags override env vars override these defaults) ---
 DEFAULT_TIMEOUT = 300.0      # seconds of wall clock per run
@@ -1100,6 +1100,14 @@ def _simple_sieve(n: int):
     return [2] + [2 * i + 1 for i in range(1, size) if sieve[i]]
 
 
+def _check_digits_row(results, expect, what):
+    """The secondary 'digits' row of a result must match its value.
+    Several commands used to verify only the primary value, so a
+    corrupted digits row was printed without any complaint."""
+    if len(results) > 1 and results[1][1] != expect:
+        _verify_fail(f"{what} digits row mismatch")
+
+
 def verify_command(name, args, results):
     """Independent check for one command. Returns a short method string
     for the `verified:` line, or None when no check applies. Raises
@@ -1201,6 +1209,11 @@ def verify_command(name, args, results):
         is_p = (v == "prime")
         if _baillie_psw(n) != is_p:
             _verify_fail("Baillie-PSW disagrees with Miller-Rabin")
+        expect_method = ("deterministic (Miller-Rabin, 13 bases)"
+                         if n < _MR_DETERMINISTIC_LIMIT else
+                         "probable prime (Miller-Rabin, 13 bases)")
+        if len(results) > 1 and results[1][1] != expect_method:
+            _verify_fail("isprime method row does not match the bound")
         return ("Baillie-PSW cross-check agrees (strong Miller-Rabin "
                 "base 2 + strong Lucas)")
 
@@ -1227,31 +1240,54 @@ def verify_command(name, args, results):
                 _verify_fail("bit length (signed width) mismatch")
         elif not (2 ** (bl - 1) <= value < 2 ** bl):
             _verify_fail("bit length does not bracket the value")
+        if len(results) > 1:
+            by = (bl + 7) // 8
+            expect_bytes = f"{by} byte" if by == 1 else f"{by} bytes"
+            if results[1][1] != expect_bytes:
+                _verify_fail("bitlen bytes row mismatch")
+            fits = [w for w in (8, 16, 32, 64, 128, 256, 512, 1024)
+                    if bl <= w]
+            expect_fits = (", ".join(f"{w}-bit" for w in fits) if fits
+                           else "none of 8/16/32/64/128/256/512/1024-bit")
+            if results[2][1] != expect_fits:
+                _verify_fail("bitlen fits row mismatch")
         return "bit length brackets the value (signed width for negatives)"
 
     if name == "factor":
         n = args[0]
         if n == 1:
+            if (str(results[0][1]) != "1" or results[1][1] != 1
+                    or results[2][1] != 1 or results[3][1] != 1):
+                _verify_fail("factor(1) rows must all be 1")
             return "n = 1 (no factors)"
         fac_s = str(results[0][1])
         prod = 1
         proven = True  # every factor below the deterministic limit?
-        for part in fac_s.split(" * "):
-            if "^" in part:
-                p, e = part.split("^")
-                prod *= int(p) ** int(e)
-                if not _is_prime(int(p)) or not _baillie_psw(int(p)):
-                    _verify_fail(f"factor {p} is not prime")
-                if int(p) >= _MR_DETERMINISTIC_LIMIT:
-                    proven = False
-            else:
-                prod *= int(part)
-                if not _is_prime(int(part)) or not _baillie_psw(int(part)):
-                    _verify_fail(f"factor {part} is not prime")
-                if int(part) >= _MR_DETERMINISTIC_LIMIT:
-                    proven = False
+        groups = []
+        try:
+            for part in fac_s.split(" * "):
+                if "^" in part:
+                    p, e = part.split("^")
+                    p, e = int(p), int(e)
+                    groups.append((p, e))
+                    prod *= p ** e
+                else:
+                    p = int(part)
+                    groups.append((p, 1))
+                    prod *= p
+        except ValueError:
+            _verify_fail("factorization string is malformed")
+        for p, _e in groups:
+            if not _is_prime(p) or not _baillie_psw(p):
+                _verify_fail(f"factor {p} is not prime")
+            if p >= _MR_DETERMINISTIC_LIMIT:
+                proven = False
         if prod != n:
             _verify_fail("factors do not multiply to N")
+        if (results[1][1] != _divisor_count(groups)
+                or results[2][1] != _divisor_sum(groups)
+                or results[3][1] != _phi(groups)):
+            _verify_fail("factor divisors/divisor-sum/phi rows mismatch")
         if proven:
             return ("factors multiply to N; all factors proven prime "
                     "(deterministic Miller-Rabin)")
@@ -1276,6 +1312,9 @@ def verify_command(name, args, results):
         r = v
         if not (r * r <= n < (r + 1) * (r + 1)):
             _verify_fail("isqrt does not bracket n")
+        if len(results) > 1 and results[1][1] != (
+                "yes" if r * r == n else "no"):
+            _verify_fail("isqrt exact flag mismatch")
         return "r² ≤ n < (r+1)²"
 
     if name == "icbrt":
@@ -1287,6 +1326,9 @@ def verify_command(name, args, results):
             ok = (r - 1) ** 3 < n <= r ** 3
         if not ok:
             _verify_fail("icbrt does not bracket n")
+        if len(results) > 1 and results[1][1] != (
+                "yes" if r ** 3 == n else "no"):
+            _verify_fail("icbrt exact flag mismatch")
         return "r³ ≤ n < (r+1)³ (truncated root for negatives)"
 
     if name == "fib":
@@ -1356,6 +1398,10 @@ def verify_command(name, args, results):
         n = args[0]
         if v % 9 != abs(n) % 9:
             _verify_fail("digit sum mod 9 mismatch")
+        if len(results) > 1:
+            expect_dr = 0 if n == 0 else 1 + (abs(n) - 1) % 9
+            if results[1][1] != expect_dr:
+                _verify_fail("digitsum digital root mismatch")
         return "digit sum ≡ n (mod 9)"
 
     if name == "tobase":
@@ -1521,6 +1567,8 @@ def verify_command(name, args, results):
 
     if name == "carmichael":
         n = args[0]
+        if v < 1:
+            _verify_fail("carmichael lambda must be >= 1")
         for a in (2, 3, 5, 7, 11):
             if math.gcd(a, n) == 1 and pow(a, v, n) != 1:
                 _verify_fail(f"carmichael a={a} test failed")
@@ -1545,6 +1593,7 @@ def verify_command(name, args, results):
         f = v if isinstance(v, Fraction) else Fraction(v)
         if f * den != num or math.gcd(f.numerator, f.denominator) != 1:
             _verify_fail("frac value × den != num or not reduced")
+        _check_digits_row(results, _frac_digits(f), "frac")
         return "value × den = num; numerator and denominator coprime"
 
     if name in ("radd", "rsub", "rmul", "rdiv"):
@@ -1561,6 +1610,7 @@ def verify_command(name, args, results):
             ok = (f * f2 == f1) if f2 != 0 else False
         if not ok:
             _verify_fail(f"{name} inverse-operation check failed")
+        _check_digits_row(results, _frac_digits(f), name)
         return "inverse-operation check agrees"
 
     if name == "dsqrt":
@@ -1572,6 +1622,7 @@ def verify_command(name, args, results):
             tol = Decimal(10) ** (-(prec - 2)) * max(Decimal(1), abs(Decimal(n)))
             if diff > tol:
                 _verify_fail("dsqrt d² does not agree with n to prec digits")
+        _check_digits_row(results, CFG_PREC, "dsqrt")
         return "d² agrees with n to prec digits"
 
     if name == "pi":
@@ -1579,6 +1630,7 @@ def verify_command(name, args, results):
             alt = _pi_machin(CFG_PREC)
             if abs(v - alt) > Decimal(10) ** (-(CFG_PREC - 2)):
                 _verify_fail("pi Machin-formula cross-check mismatch")
+        _check_digits_row(results, CFG_PREC, "pi")
         return "Machin's formula (16·arctan(1/5) − 4·arctan(1/239)) agrees"
 
     if name == "e":
@@ -1586,6 +1638,7 @@ def verify_command(name, args, results):
             alt = Decimal(1).exp()
             if abs(v - alt) > Decimal(10) ** (-(CFG_PREC - 2)):
                 _verify_fail("e Decimal.exp(1) cross-check mismatch")
+        _check_digits_row(results, CFG_PREC, "e")
         return "Decimal.exp(1) agrees"
 
     if name == "dexp":
@@ -1595,6 +1648,7 @@ def verify_command(name, args, results):
             if abs(back - x) > Decimal(10) ** (-(CFG_PREC - 2)) * max(
                     Decimal(1), abs(x)):
                 _verify_fail("dexp ln(exp(x)) != x")
+        _check_digits_row(results, CFG_PREC, "dexp")
         return "ln(exp(x)) = x"
 
     if name == "dln":
@@ -1604,6 +1658,7 @@ def verify_command(name, args, results):
             if abs(back - x) > Decimal(10) ** (-(CFG_PREC - 2)) * max(
                     Decimal(1), abs(x)):
                 _verify_fail("dln exp(ln(x)) != x")
+        _check_digits_row(results, CFG_PREC, "dln")
         return "exp(ln(x)) = x"
 
     return None
