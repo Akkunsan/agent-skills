@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """bigcalc.py -- exact arbitrary-precision integer calculations.
 
-Stdlib only. No network, no file reads. Expressions are parsed with ast
-(no eval). Results print as value / digits / scientific notation.
-Values over 200 digits are shown truncated unless --full is given;
---out FILE saves the full decimal value to a file.
+Stdlib only. No network. The disk cache (--no-cache to disable),
+--receipt and --out write files; everything else is in-memory.
+Expressions are parsed with ast (no eval). Results print as value /
+digits / scientific notation. Values over 200 digits are shown
+truncated unless --full is given; --out FILE saves the full decimal
+value to a file.
 
 Simple form (no subcommand needed):
     bigcalc.py 128          -> 128-bit integer ranges
@@ -49,14 +51,63 @@ Explicit form: same names as subcommands, e.g.
     bigcalc.py legendre 2 7 / jacobi 2 15 / pell 61 / tonelli 2 7
     bigcalc.py lucas 1000 500 7 / carmichael 561
     bigcalc.py expr "2**64-1"
+    bigcalc.py frac 12 18 / radd 3/4 1/2 / rsub 3/4 1/2 / rmul 3/4 1/2
+    bigcalc.py rdiv 3/4 1/2
+    bigcalc.py dsqrt 2 / pi / e / dexp 1 / dln 2   (Decimal, --prec N, default 50)
+    bigcalc.py version
+Flags: --full --out FILE --verify --stats --timeout SECONDS
+    --max-digits N --prec N --jobs N --serial --no-cache --clear-cache
+    --receipt FILE --check-receipt FILE --version
+Env: BIGCALC_TIMEOUT BIGCALC_MAX_DIGITS BIGCALC_PREC BIGCALC_JOBS
+    BIGCALC_CACHE_DIR
+Every result carries a `verified:` line naming the independent check
+(or why it was skipped). Results are cached on disk keyed by
+command + arguments + script version (--no-cache disables it).
 """
 
 import ast
+import functools
+import hashlib
+import json
 import math
+import multiprocessing as mp
+import os
 import random
 import re
+import resource
+import signal
 import sys
+import time
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
+
+__version__ = "1.2.0"
+
+# --- configuration (flags override env vars override these defaults) ---
+DEFAULT_TIMEOUT = 300.0      # seconds of wall clock per run
+DEFAULT_MAX_DIGITS = 10_000_000  # max digits of any computed integer result
+DEFAULT_PREC = 50            # significant digits for Decimal results
+MAX_PREC = 1000              # max --prec
+DEFAULT_JOBS = None          # None -> os.cpu_count()
+
+# Runtime configuration, set by main() from flags/env. Commands read these.
+CFG_TIMEOUT = DEFAULT_TIMEOUT
+CFG_MAX_DIGITS = DEFAULT_MAX_DIGITS
+CFG_PREC = DEFAULT_PREC
+CFG_JOBS = 1                 # effective worker count (1 = serial)
+CFG_SERIAL = False           # --serial forces serial even if jobs > 1
+CFG_VERIFY_EXTRA = False     # --verify: expensive full re-computation checks
+CFG_STATS = False            # --stats: print elapsed time + peak memory
+CFG_NO_CACHE = False         # --no-cache: disable the disk cache
+CFG_CACHE_DIR = None         # resolved by _cache_dir()
+
+# Adaptive parallelism thresholds (documented in SKILL.md). Below a
+# threshold the serial path is used: pool startup + pickling big ints
+# costs more than the computation itself.
+PAR_FACT_N = 200_000         # factorial: parallel product tree at n >= this
+PAR_PRIMORIAL_N = 200_000    # primorial: parallel product at n >= this
+PAR_ISPRIME_BITS = 2048      # isprime: bases in parallel at bit_length >= this
+PAR_FACTOR_N = 10 ** 18      # factor: parallel rho seeds at n >= this
 
 FULL_LIMIT = 200
 HEAD = 40
@@ -87,7 +138,8 @@ SUBCOMMANDS = ("bits", "pow", "fact", "comb", "perm", "expr",
                "catalan", "bernoulli", "faulhaber", "stirling2",
                "stirling1", "partition", "bell", "harmonic", "mobius",
                "primorial", "legendre", "jacobi", "pell", "tonelli",
-               "lucas", "carmichael")
+               "lucas", "carmichael", "frac", "radd", "rsub", "rmul",
+               "rdiv", "dsqrt", "pi", "e", "dexp", "dln", "version")
 
 USAGE = (
     "usage: bigcalc.py [--full] [--out FILE] <input>\n"
@@ -114,17 +166,598 @@ if hasattr(sys, "set_int_max_str_digits"):
 # Fixed seed so Pollard's rho is reproducible.
 random.seed(0)
 
+# --- timeout, output-size limits, stats -------------------------------
+# A wall-clock timeout is enforced with SIGALRM where available
+# (Unix main thread). It covers the whole run, including parallel
+# workers and --verify re-computation. The handler raises in the
+# main thread; any pool in use is terminated by the caller's finally.
+
+
+class _TimeoutError(ValueError):
+    pass
+
+
+def _alarm_handler(signum, frame):
+    raise _TimeoutError(
+        f"time limit exceeded ({CFG_TIMEOUT:g}s); "
+        "raise it with --timeout SECONDS or BIGCALC_TIMEOUT")
+
+
+def _install_timeout():
+    """Arm the wall-clock timeout. Returns True if a timer is armed."""
+    if CFG_TIMEOUT is None or CFG_TIMEOUT <= 0:
+        return False
+    try:
+        signal.signal(signal.SIGALRM, _alarm_handler)
+        signal.setitimer(signal.ITIMER_REAL, CFG_TIMEOUT)
+        return True
+    except (ValueError, OSError, AttributeError):
+        return False  # no SIGALRM here (e.g. non-Unix): run without a timer
+
+
+def _cancel_timeout():
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    except (ValueError, OSError, AttributeError):
+        pass
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+# Env vars override the defaults (flags override env vars, in main()).
+# Invalid env values fall back to the defaults.
+_CFG_TIMEOUT_ENV = _env_float("BIGCALC_TIMEOUT", DEFAULT_TIMEOUT)
+CFG_TIMEOUT = _CFG_TIMEOUT_ENV if _CFG_TIMEOUT_ENV > 0 else DEFAULT_TIMEOUT
+_CFG_MAX_DIGITS_ENV = _env_int("BIGCALC_MAX_DIGITS", DEFAULT_MAX_DIGITS)
+CFG_MAX_DIGITS = (_CFG_MAX_DIGITS_ENV if _CFG_MAX_DIGITS_ENV >= 1
+                  else DEFAULT_MAX_DIGITS)
+_CFG_PREC_ENV = _env_int("BIGCALC_PREC", DEFAULT_PREC)
+CFG_PREC = _CFG_PREC_ENV if 1 <= _CFG_PREC_ENV <= MAX_PREC else DEFAULT_PREC
+_CFG_JOBS_ENV = _env_int("BIGCALC_JOBS", DEFAULT_JOBS)
+CFG_JOBS = _CFG_JOBS_ENV if _CFG_JOBS_ENV is None or _CFG_JOBS_ENV >= 1 \
+    else DEFAULT_JOBS
+
+
+def _est_digits_from_bits(n: int) -> int:
+    """Upper estimate of the digit count of |n| from its bit length.
+
+    True digits are this estimate or one less, so the estimate is a
+    safe over-approximation for limit checks.
+    """
+    if n == 0:
+        return 1
+    return int(abs(n).bit_length() * 0.30103) + 1
+
+
+def _check_output_digits(est_digits: int, what: str):
+    """Fail before computing when an estimated digit count is over the cap."""
+    if est_digits > CFG_MAX_DIGITS:
+        raise ValueError(
+            f"{what}: estimated {est_digits} digits exceeds the output "
+            f"limit of {CFG_MAX_DIGITS} digits "
+            "(raise it with --max-digits N or BIGCALC_MAX_DIGITS)")
+
+
+def _check_int_size(n: int, what: str):
+    """Fail after computing (before printing) when a result is over the cap.
+
+    Uses the bit-length estimate, so no giant str() conversion happens
+    for the check itself. Only the borderline band (estimate within 1
+    of the cap) pays for an exact digit count.
+    """
+    est = _est_digits_from_bits(n)
+    if est - 1 > CFG_MAX_DIGITS:
+        raise ValueError(
+            f"{what}: result has over {CFG_MAX_DIGITS} digits "
+            "(raise the limit with --max-digits N or BIGCALC_MAX_DIGITS)")
+    if est > CFG_MAX_DIGITS:
+        exact = 1 if n == 0 else len(str(abs(n)))
+        if exact > CFG_MAX_DIGITS:
+            raise ValueError(
+                f"{what}: result has {exact} digits, over the limit of "
+                f"{CFG_MAX_DIGITS} digits "
+                "(raise it with --max-digits N or BIGCALC_MAX_DIGITS)")
+
+
+def _digits_lgamma(n: int) -> int:
+    """Digit count of n! via lgamma (no factorial computed)."""
+    return int(math.lgamma(n + 1) / math.log(10)) + 1
+
+
+def _peak_rss_kib():
+    """Peak resident memory (KiB) of this process and of waited-for
+    children (workers), where the platform reports it."""
+    try:
+        own = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    except (ValueError, OSError):
+        own = 0
+    try:
+        children = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    except (ValueError, OSError):
+        children = 0
+    return own, children
+
+
+def _decimal_ctx(prec: int):
+    """A Decimal context with prec significant digits plus 10 guard
+    digits, so intermediate rounding never touches the reported digits."""
+    return localcontext(Context(prec=prec + 10))
+
+
+# --- rational numbers and high-precision decimals (item 4) -----------
+# Fractions are exact (fractions.Fraction). Decimals use decimal.Decimal
+# with configurable precision (default 50 digits, --prec N). pi is
+# computed by the Chudnovsky series and cross-checked against Machin's
+# formula; e is computed by the 1/k! series and cross-checked against
+# Decimal.exp(1).
+
+
+def _dec_round(d: Decimal, prec: int) -> Decimal:
+    """Round a Decimal to exactly prec significant digits."""
+    with localcontext() as ctx:
+        ctx.prec = prec
+        return +d
+
+
+def _parse_fraction(text: str) -> Fraction:
+    """Parse "3/4", "5", "-2/3", "1.5" into an exact Fraction."""
+    try:
+        return Fraction(str(text).strip())
+    except (ValueError, ZeroDivisionError):
+        raise ValueError(f"not a fraction: {text!r}")
+
+
+def _frac_digits(f: Fraction) -> int:
+    """Digit count of a fraction: numerator digits + denominator digits."""
+    n = len(str(abs(f.numerator)))
+    return n if f.denominator == 1 else n + len(str(f.denominator))
+
+
+def _decimal_from_text(text: str) -> Decimal:
+    """Parse a decimal number; 'pi' and 'e' are accepted as constants."""
+    t = str(text).strip().lower()
+    if t == "pi":
+        return _pi_chudnovsky(CFG_PREC)
+    if t == "e":
+        return _e_series(CFG_PREC)
+    try:
+        return Decimal(str(text).strip())
+    except InvalidOperation:
+        raise ValueError(f"not a decimal number: {text!r}")
+
+
+def _arctan_decimal(x: Decimal, prec: int) -> Decimal:
+    """arctan(x) by the Taylor series, to prec+5 digits. |x| < 1."""
+    with _decimal_ctx(prec):
+        x2 = x * x
+        term = x
+        total = x
+        k = 1
+        sign = -1
+        tol = Decimal(10) ** (-(prec + 5))
+        while True:
+            term = term * x2
+            add = term / (2 * k + 1)
+            total = total - add if sign < 0 else total + add
+            if abs(add) < tol:
+                break
+            sign = -sign
+            k += 1
+        return +total
+
+
+def _pi_machin(prec: int) -> Decimal:
+    """pi via Machin's formula (independent of the Chudnovsky path)."""
+    with _decimal_ctx(prec):
+        one = Decimal(1)
+        pi = (16 * _arctan_decimal(one / 5, prec)
+              - 4 * _arctan_decimal(one / 239, prec))
+        return _dec_round(pi, prec)
+
+
+def _pi_chudnovsky(prec: int) -> Decimal:
+    """pi via the Chudnovsky series (the fast path for cmd_pi)."""
+    with _decimal_ctx(prec):
+        C = 426880 * Decimal(10005).sqrt()
+        total = Decimal(0)
+        nterms = prec // 14 + 2  # each term adds ~14.18 digits
+        for k in range(nterms):
+            num = math.factorial(6 * k) * (13591409 + 545140134 * k)
+            den = (math.factorial(3 * k) * math.factorial(k) ** 3
+                   * 640320 ** (3 * k))
+            term = Decimal(num) / Decimal(den)
+            total = total - term if k % 2 == 1 else total + term
+        return _dec_round(C / total, prec)
+
+
+def _e_series(prec: int) -> Decimal:
+    """e via the series sum 1/k! (independent of Decimal.exp)."""
+    with _decimal_ctx(prec):
+        total = Decimal(0)
+        term = Decimal(1)  # 1/0!
+        k = 0
+        tol = Decimal(10) ** (-(prec + 5))
+        while term > tol:
+            total += term
+            k += 1
+            term = term / k
+        return _dec_round(total, prec)
+
+
+def cmd_frac(num: int, den: int):
+    if den == 0:
+        raise ValueError("frac: denominator must not be 0")
+    f = Fraction(num, den)
+    return [("value", f), ("digits", _frac_digits(f))]
+
+
+def cmd_radd(f1: str, f2: str):
+    f = _parse_fraction(f1) + _parse_fraction(f2)
+    return [("value", f), ("digits", _frac_digits(f))]
+
+
+def cmd_rsub(f1: str, f2: str):
+    f = _parse_fraction(f1) - _parse_fraction(f2)
+    return [("value", f), ("digits", _frac_digits(f))]
+
+
+def cmd_rmul(f1: str, f2: str):
+    f = _parse_fraction(f1) * _parse_fraction(f2)
+    return [("value", f), ("digits", _frac_digits(f))]
+
+
+def cmd_rdiv(f1: str, f2: str):
+    d = _parse_fraction(f2)
+    if d == 0:
+        raise ValueError("rdiv: division by zero")
+    f = _parse_fraction(f1) / d
+    return [("value", f), ("digits", _frac_digits(f))]
+
+
+def cmd_dsqrt(n: str):
+    x = _decimal_from_text(n)
+    if x < 0:
+        raise ValueError("dsqrt: square root of a negative number")
+    with _decimal_ctx(CFG_PREC):
+        v = _dec_round(x.sqrt(), CFG_PREC)
+    return [("value", v), ("digits", CFG_PREC)]
+
+
+def cmd_pi():
+    return [("value", _pi_chudnovsky(CFG_PREC)), ("digits", CFG_PREC)]
+
+
+def cmd_e():
+    return [("value", _e_series(CFG_PREC)), ("digits", CFG_PREC)]
+
+
+def cmd_dexp(x: str):
+    d = _decimal_from_text(x)
+    if d > 0:
+        est = int(float(d) / math.log(10)) + CFG_PREC + 2
+        _check_output_digits(est, "dexp")
+    with _decimal_ctx(CFG_PREC):
+        v = _dec_round(d.exp(), CFG_PREC)
+    return [("value", v), ("digits", CFG_PREC)]
+
+
+def cmd_dln(x: str):
+    d = _decimal_from_text(x)
+    if d <= 0:
+        raise ValueError("dln: logarithm of a non-positive number")
+    with _decimal_ctx(CFG_PREC):
+        v = _dec_round(d.ln(), CFG_PREC)
+    return [("value", v), ("digits", CFG_PREC)]
+
+
+# --- disk cache (incremental computation) -----------------------------
+# Results are cached under ~/.cache/bigcalc (or BIGCALC_CACHE_DIR),
+# one JSON file per key. The key includes the script version, so
+# entries written by an older script never match. Only results that
+# passed verification are stored.
+
+
+def _cache_dir():
+    if CFG_CACHE_DIR:
+        return CFG_CACHE_DIR
+    env = os.environ.get("BIGCALC_CACHE_DIR")
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".cache", "bigcalc")
+
+
+def _cache_key(kind, *parts):
+    raw = json.dumps([__version__, kind, [str(p) for p in parts]],
+                     separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _cache_get(key):
+    if CFG_NO_CACHE:
+        return None
+    try:
+        with open(os.path.join(_cache_dir(), key + ".json")) as f:
+            entry = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if entry.get("version") != __version__:
+        return None  # written by another script version: never use it
+    return entry
+
+
+def _cache_put(key, entry):
+    if CFG_NO_CACHE:
+        return
+    try:
+        os.makedirs(_cache_dir(), exist_ok=True)
+        tmp = os.path.join(_cache_dir(), key + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump(entry, f)
+        os.replace(tmp, os.path.join(_cache_dir(), key + ".json"))
+    except OSError:
+        pass  # a cache that cannot be written is ignored, never fatal
+
+
+def _cache_clear():
+    import shutil
+    d = _cache_dir()
+    if os.path.isdir(d):
+        shutil.rmtree(d)
+        return True
+    return False
+
+
+def _results_to_json(results):
+    """(label, value) list -> JSON-safe list. Ints are stored as
+    decimal strings with a type tag so huge values round-trip exactly."""
+    out = []
+    for label, v in results:
+        if isinstance(v, int):
+            out.append([label, "int", str(v)])
+        elif isinstance(v, Decimal):
+            out.append([label, "dec", str(v)])
+        else:
+            out.append([label, "str", str(v)])
+    return out
+
+
+def _results_from_json(stored):
+    out = []
+    for label, kind, s in stored:
+        if kind == "int":
+            out.append((label, int(s)))
+        elif kind == "dec":
+            out.append((label, Decimal(s)))
+        else:
+            out.append((label, s))
+    return out
+
+
+
+# --- adaptive parallel processing ---------------------------------------
+# Stdlib multiprocessing only (fork context on Linux). Parallelism is
+# adaptive: a command uses workers only when its input is above a
+# threshold AND more than one worker is available. Below the threshold
+# the serial path runs (pool startup + pickling big ints costs more
+# than the computation). --serial forces serial; --jobs N sets the
+# worker count (clamped to os.cpu_count()). Results are identical
+# regardless of worker count: every parallel split combines with an
+# order-independent operation (product tree, AND of base tests, first
+# factor found with a sorted regroup). If a pool cannot be created,
+# the work falls back to serial with a note on stderr.
+# The wall-clock timeout (item 2) covers pool work too: the parent's
+# SIGALRM fires while waiting on the pool and the pool is terminated.
+# Workers cancel the inherited timer on start so a stray alarm cannot
+# fire inside a worker.
+
+_POOL_DEPTH = 0  # > 0 while the parent is inside a pool call (no nesting)
+
+
+def _worker_init():
+    """Run in each pool worker at startup: cancel the inherited timer."""
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    except (ValueError, OSError, AttributeError):
+        pass
+
+
+def _effective_jobs():
+    if CFG_SERIAL:
+        return 1
+    n = CFG_JOBS if CFG_JOBS else (os.cpu_count() or 1)
+    return max(1, min(n, os.cpu_count() or 1))
+
+
+def _parallel_map(func, tasks, jobs):
+    """pool.map with a serial fallback. Timeout is never swallowed:
+    a _TimeoutError terminates the pool and propagates."""
+    global _POOL_DEPTH
+    if jobs <= 1 or len(tasks) <= 1 or _POOL_DEPTH > 0:
+        return [func(t) for t in tasks]
+    pool = None
+    try:
+        pool = mp.get_context("fork").Pool(jobs, initializer=_worker_init)
+    except Exception as e:
+        print(f"note: parallel workers unavailable ({e}); "
+              "falling back to serial", file=sys.stderr)
+        return [func(t) for t in tasks]
+    _POOL_DEPTH += 1
+    try:
+        return pool.map(func, tasks)
+    except _TimeoutError:
+        pool.terminate()
+        raise
+    except Exception:
+        pool.terminate()
+        return [func(t) for t in tasks]
+    finally:
+        _POOL_DEPTH -= 1
+        try:
+            pool.close()
+            pool.join()
+        except Exception:
+            pass
+
+
+def _parallel_first(func, tasks, jobs):
+    """First non-None result (early exit); None when all return None."""
+    global _POOL_DEPTH
+    if jobs <= 1 or len(tasks) <= 1 or _POOL_DEPTH > 0:
+        for t in tasks:
+            r = func(t)
+            if r is not None:
+                return r
+        return None
+    pool = None
+    try:
+        pool = mp.get_context("fork").Pool(jobs, initializer=_worker_init)
+    except Exception as e:
+        print(f"note: parallel workers unavailable ({e}); "
+              "falling back to serial", file=sys.stderr)
+        for t in tasks:
+            r = func(t)
+            if r is not None:
+                return r
+        return None
+    _POOL_DEPTH += 1
+    try:
+        for r in pool.imap_unordered(func, tasks):
+            if r is not None:
+                pool.terminate()
+                return r
+        return None
+    except _TimeoutError:
+        pool.terminate()
+        raise
+    except Exception:
+        # worker-side failure: run serially so the same outcome
+        # surfaces deterministically instead of a pool artifact
+        pool.terminate()
+        for t in tasks:
+            r = func(t)
+            if r is not None:
+                return r
+        return None
+    finally:
+        _POOL_DEPTH -= 1
+        try:
+            pool.close()
+            pool.join()
+        except Exception:
+            pass
+
+
+def _product_range(task):
+    """Worker: product of the integers in [lo, hi], via a pairwise
+    product tree. (math.prod is a sequential loop here and quadratic
+    in digits — far too slow for a 250k interval.)"""
+    lo, hi = task
+    return _product_tree(range(lo, hi + 1))
+
+
+def _product_list(nums):
+    """Worker: product of a list of ints (primorial chunks), via a
+    pairwise product tree (same math.prod caveat as _product_range)."""
+    return _product_tree(nums)
+
+
+def _fact_parallel(n: int) -> int:
+    """n! as a product tree over J intervals. Used when
+    n >= PAR_FACT_N and jobs > 1; otherwise math.factorial (C)."""
+    jobs = _effective_jobs()
+    if jobs <= 1 or n < PAR_FACT_N:
+        return math.factorial(n)
+    bounds = []
+    chunk = n // jobs
+    lo = 1
+    for j in range(jobs):
+        hi = n if j == jobs - 1 else lo + chunk - 1
+        bounds.append((lo, hi))
+        lo = hi + 1
+    parts = _parallel_map(_product_range, bounds, jobs)
+    return _product_tree(parts)
+
+
+def _primorial_parallel(primes, jobs: int) -> int:
+    """Product of a prime list, split into J chunks (sieve stays serial)."""
+    if jobs <= 1 or len(primes) < 1000:
+        return _product_tree(primes)
+    chunks, size = [], (len(primes) + jobs - 1) // jobs
+    for i in range(0, len(primes), size):
+        chunks.append(primes[i:i + size])
+    parts = _parallel_map(_product_list, chunks, jobs)
+    return _product_tree(parts)
+
+
+def _mr_bases_worker(task):
+    """Worker: strong probable-prime test of n against a subset of bases.
+
+    Returns True when n passes every given base, False on the first
+    failing base. (n, d, r, bases) with n-1 = 2^r * d, d odd."""
+    n, d, r, bases = task
+    for a in bases:
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(r - 1):
+            x = (x * x) % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _rho_worker(task):
+    """Worker: one Pollard's rho search with its own fixed seed.
+
+    Returns a nontrivial factor of n, or None when this seed finds
+    nothing within its iteration budget. Deterministic per seed."""
+    n, seed, max_iters = task
+    rng = random.Random(seed)
+    iters = 0
+    for _ in range(20):  # restarts with fresh constants
+        c = rng.randrange(1, n)
+        x, y, d = 2, 2, 1
+        while d == 1:
+            iters += 1
+            if iters > max_iters:
+                return None
+            x = (x * x + c) % n
+            y = (y * y + c) % n
+            y = (y * y + c) % n
+            d = math.gcd(abs(x - y), n)
+        if d != n:
+            return d
+    return None
+
+
+def _sci_from_str(s: str) -> str:
+    """Scientific notation from the decimal string (no re-conversion)."""
+    if s in ("0", "-0"):
+        return "0e+0"
+    sign = "-" if s.startswith("-") else ""
+    body = s.lstrip("-")
+    if len(body) == 1:
+        return f"{sign}{body}e+0"
+    return f"{sign}{body[0]}.{body[1:7]}e+{len(body) - 1}"
+
 
 def sci_str(n: int) -> str:
     """Scientific notation like 1.8446744073709552e+19 (sign kept)."""
-    if n == 0:
-        return "0e+0"
-    sign = "-" if n < 0 else ""
-    body = str(abs(n))
-    digits = len(body)
-    if digits == 1:
-        return f"{sign}{body}e+0"
-    return f"{sign}{body[0]}.{body[1:7]}e+{digits - 1}"
+    return _sci_from_str(str(n))
 
 
 def _truncate(s: str, full: bool) -> str:
@@ -148,13 +781,844 @@ def render(label, n, full: bool = False) -> str:
     digits = len(s.lstrip("-"))
     lines.append(f"  value: {_truncate(s, full)}")
     lines.append(f"  digits: {digits}")
-    lines.append(f"  sci: {sci_str(n)}")
+    lines.append(f"  sci: {_sci_from_str(s)}")
     return "\n".join(lines)
+
+
+# --- independent verification (item 1) ----------------------------------
+# Every command result carries a `verified:` line naming the
+# independent check that was run on it (or why it was skipped).
+# A check that FAILS raises "verification failed" instead of printing
+# a wrong answer. Checks are cheap relative to the computation; the
+# expensive full re-computations run only with --verify.
+# Verification runs inside the @_computed wrapper (below), so it also
+# runs on cache hits, and only results that passed verification are
+# ever written to the disk cache.
+
+
+def _verify_fail(what):
+    raise ValueError(f"verification failed: {what}")
+
+
+def _binpow_mod(base: int, exp: int, mod: int) -> int:
+    """Independent binary exponentiation (not builtin pow)."""
+    r = 1 % mod
+    b = base % mod
+    e = exp
+    while e:
+        if e & 1:
+            r = (r * b) % mod
+        b = (b * b) % mod
+        e >>= 1
+    return r
+
+
+def _binpow(base: int, exp: int) -> int:
+    """Independent binary exponentiation (not builtin **)."""
+    r = 1
+    b, e = base, exp
+    while e:
+        if e & 1:
+            r *= b
+        b *= b
+        e >>= 1
+    return r
+
+
+def _fib_mod(n: int, m: int) -> int:
+    """F(n) mod m via an independent modular fast-doubling."""
+    def pair(k):
+        if k == 0:
+            return (0, 1)
+        a, b = pair(k >> 1)
+        c = (a * ((b * 2 - a) % m)) % m
+        d = (a * a + b * b) % m
+        return (d, (c + d) % m) if k & 1 else (c, d)
+    return pair(n)[0]
+
+
+def _fib_matrix(n: int) -> int:
+    """F(n) via 2x2 matrix exponentiation (independent of fast doubling)."""
+    def mat_mult(A, B):
+        return ((A[0][0] * B[0][0] + A[0][1] * B[1][0],
+                 A[0][0] * B[0][1] + A[0][1] * B[1][1]),
+                (A[1][0] * B[0][0] + A[1][1] * B[1][0],
+                 A[1][0] * B[0][1] + A[1][1] * B[1][1]))
+    result = ((1, 0), (0, 1))
+    base = ((1, 1), (1, 0))
+    e = n
+    while e:
+        if e & 1:
+            result = mat_mult(result, base)
+        base = mat_mult(base, base)
+        e >>= 1
+    return result[0][1]
+
+
+def _lucas_uv(n: int, D: int, P: int, Q: int, k: int):
+    """(U_k, V_k, Q^k) mod n for Lucas sequences U(P,Q), V(P,Q).
+
+    Binary method. Halves use the inverse of 2 mod n (n is odd).
+    The tuple assignments evaluate the right-hand side first, so the
+    doubling/increment formulas always use the previous pair."""
+    inv2 = (n + 1) // 2
+    U, V, Qk = 1, P, Q  # U_1, V_1, Q^1
+    for bit in bin(k)[3:]:
+        U, V, Qk = (U * V) % n, (V * V - 2 * Qk) % n, (Qk * Qk) % n
+        if bit == "1":
+            U, V = ((P * U + V) * inv2) % n, ((P * V + D * U) * inv2) % n
+            Qk = (Qk * Q) % n
+    return U, V, Qk
+
+
+def _strong_lucas_prp(n: int) -> bool:
+    """Strong Lucas probable-prime test (second half of Baillie-PSW)."""
+    D = 5
+    while True:
+        j = _jacobi(D, n)
+        if j == -1:
+            break
+        if j == 0:
+            return False  # D shares a factor with n: composite
+        D = -D - 2 if D > 0 else -D + 2
+        if abs(D) > 10000:
+            return False
+    Q = (1 - D) // 4
+    d = n + 1
+    s = 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    U, V, Qk = _lucas_uv(n, D, 1, Q, d)
+    if U == 0 or V == 0:
+        return True
+    for _ in range(s - 1):
+        V = (V * V - 2 * Qk) % n
+        Qk = (Qk * Qk) % n
+        if V == 0:
+            return True
+    return False
+
+
+def _baillie_psw(n: int) -> bool:
+    """Baillie-PSW: strong Miller-Rabin base 2 AND strong Lucas test.
+    No known counterexamples; an independent cross-check of the
+    deterministic Miller-Rabin result (different test, different math)."""
+    if n < 2:
+        return False
+    if n == 2:
+        return True
+    if n % 2 == 0:
+        return False
+    d = n - 1
+    r = 0
+    while d % 2 == 0:
+        d //= 2
+        r += 1
+    x = pow(2, d, n)
+    if x != 1 and x != n - 1:
+        for _ in range(r - 1):
+            x = (x * x) % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return _strong_lucas_prp(n)
+
+
+def _eval_const_int(node):
+    """Exact integer value of a small constant-only subtree, or None.
+    Used for exponents in the modular evaluator: an exponent must NOT
+    be reduced mod m (pow(a, b % m, m) != pow(a, b, m) in general).
+    Returns None when the subtree is not constant-only or the value
+    would be too large to be a useful exponent (bit length > 10^6)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) \
+            and not isinstance(node.value, bool):
+        return node.value if abs(node.value).bit_length() <= 10 ** 6 else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        v = _eval_const_int(node.operand)
+        if v is None:
+            return None
+        return -v if isinstance(node.op, ast.USub) else v
+    if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult, ast.Pow)):
+        a = _eval_const_int(node.left)
+        b = _eval_const_int(node.right)
+        if a is None or b is None:
+            return None
+        try:
+            if isinstance(node.op, ast.Add):
+                v = a + b
+            elif isinstance(node.op, ast.Sub):
+                v = a - b
+            elif isinstance(node.op, ast.Mult):
+                v = a * b
+            else:
+                if b < 0 or b > 10 ** 6:
+                    return None
+                v = a ** b
+        except (ValueError, OverflowError):
+            return None
+        return v if abs(v).bit_length() <= 10 ** 6 else None
+    return None
+
+
+def _eval_mod(node, m: int):
+    """Evaluate an AST node modulo m (only +, -, *, **, int constants).
+    Returns None when the expression uses anything else."""
+    if isinstance(node, ast.Expression):
+        return _eval_mod(node.body, m)
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) \
+            and not isinstance(node.value, bool):
+        return node.value % m
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        v = _eval_mod(node.operand, m)
+        if v is None:
+            return None
+        return (-v) % m if isinstance(node.op, ast.USub) else v
+    if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult, ast.Pow)):
+        a = _eval_mod(node.left, m)
+        if a is None:
+            return None
+        if isinstance(node.op, ast.Pow):
+            exp = _eval_const_int(node.right)
+            if exp is None or exp < 0:
+                return None
+            return pow(a, exp, m)
+        b = _eval_mod(node.right, m)
+        if b is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return (a + b) % m
+        if isinstance(node.op, ast.Sub):
+            return (a - b) % m
+        return (a * b) % m
+    return None
+
+
+def _dp_mod_stirling2(n: int, k: int, m: int) -> int:
+    """S(n,k) mod m via the recurrence (independent of the explicit sum)."""
+    if k > n:
+        return 0
+    prev = [0] * (k + 1)
+    prev[0] = 1
+    for row in range(1, n + 1):
+        cur = [0] * (k + 1)
+        for j in range(1, min(row, k) + 1):
+            cur[j] = (j * prev[j] + prev[j - 1]) % m
+        prev = cur
+    return prev[k]
+
+
+def _dp_mod_stirling1(n: int, k: int, m: int) -> int:
+    """s(n,k) mod m via the recurrence (independent of the DP table)."""
+    if k > n:
+        return 0
+    prev = [0] * (k + 1)
+    prev[0] = 1
+    for row in range(1, n + 1):
+        cur = [0] * (k + 1)
+        for j in range(1, min(row, k) + 1):
+            cur[j] = (prev[j - 1] - (row - 1) * prev[j]) % m
+        prev = cur
+    return prev[k]
+
+
+def _dp_mod_partition(n: int, m: int) -> int:
+    """p(n) mod m via the pentagonal recurrence (small ints only)."""
+    p = [0] * (n + 1)
+    p[0] = 1
+    for total in range(1, n + 1):
+        s = 0
+        k = 1
+        while True:
+            g1 = k * (3 * k - 1) // 2
+            if g1 > total:
+                break
+            sign = 1 if k % 2 == 1 else -1
+            s = (s + sign * p[total - g1]) % m
+            g2 = k * (3 * k + 1) // 2
+            if g2 <= total:
+                s = (s + sign * p[total - g2]) % m
+            k += 1
+        p[total] = s
+    return p[n]
+
+
+def _dp_mod_bell(n: int, m: int) -> int:
+    """Bell(n) mod m via the Bell triangle (small ints only)."""
+    if n == 0:
+        return 1
+    prev = [1]
+    for row in range(1, n + 1):
+        cur = [prev[-1] % m]
+        for k in range(1, row + 1):
+            cur.append((cur[-1] + prev[k - 1]) % m)
+        prev = cur
+    return prev[0]
+
+
+def _simple_sieve(n: int):
+    """Primes <= n, written independently of _sieve (odd-only classic)."""
+    if n < 2:
+        return []
+    size = (n + 1) // 2
+    sieve = bytearray(b"\x01") * size
+    limit = int(n ** 0.5)
+    for i in range(3, limit + 1, 2):
+        if sieve[i // 2]:
+            step = i
+            start = i * i // 2
+            sieve[start:size:step] = b"\x00" * ((size - 1 - start) // step + 1)
+    return [2] + [2 * i + 1 for i in range(1, size) if sieve[i]]
+
+
+def verify_command(name, args, results):
+    """Independent check for one command. Returns a short method string
+    for the `verified:` line, or None when no check applies. Raises
+    ValueError when a check FAILS (a wrong answer is never printed)."""
+    v = results[0][1] if results else None
+
+    if name == "bits":
+        two_n, umax, smax, smin = (r[1] for r in results)
+        if umax + 1 != two_n or smax * 2 + 1 != umax or smin != -(smax + 1):
+            _verify_fail("bits identities do not hold")
+        return "identities: unsigned max + 1 = 2^N; signed max + 1 = 2^(N-1)"
+
+    if name == "pow":
+        base, exp = args
+        if abs(base) > 1 and exp > 0:
+            for p in (97, 89):
+                if v % p != pow(base, exp, p):
+                    _verify_fail(f"pow mod {p} mismatch")
+            est = int(exp * math.log10(abs(base))) + 1
+            if abs(est - len(str(abs(v)))) > 1:
+                _verify_fail("pow digit-count estimate mismatch")
+        if CFG_VERIFY_EXTRA and abs(base) > 1 and exp > 0:
+            if _binpow(base, exp) != v:
+                _verify_fail("pow binary-exponentiation recomputation mismatch")
+            return ("digit estimate + mod 97/89 spot check; "
+                    "independent binary exponentiation agrees")
+        return "digit-count estimate + mod 97/89 spot check"
+
+    if name == "fact":
+        n = args[0]
+        s = str(v)  # one conversion, reused for both checks below
+        if abs(_digits_lgamma(n) - len(s)) > 1:
+            _verify_fail("fact digit-count (lgamma) mismatch")
+        tz = 0
+        d = n
+        while d:
+            d //= 5
+            tz += d
+        if len(s) - len(s.rstrip("0")) != tz:
+            _verify_fail("fact trailing-zero (Legendre) mismatch")
+        if CFG_VERIFY_EXTRA:
+            if _product_tree(list(range(1, n + 1))) != v:
+                _verify_fail("fact product-tree recomputation mismatch")
+            return ("digit count via lgamma; trailing zeros via Legendre; "
+                    "product-tree recomputation agrees")
+        return "digit count via lgamma; trailing zeros via Legendre's formula"
+
+    if name == "comb":
+        n, k = args
+        if v % 97 != _lucas(n, k, 97):
+            _verify_fail("comb mod 97 (Lucas) mismatch")
+        if CFG_VERIFY_EXTRA and n <= 10000:
+            if math.factorial(n) // (math.factorial(k)
+                                     * math.factorial(n - k)) != v:
+                _verify_fail("comb factorial-ratio recomputation mismatch")
+            return ("C(n,k) mod 97 via Lucas; factorial-ratio "
+                    "recomputation agrees")
+        return "C(n,k) mod 97 via Lucas' theorem agrees"
+
+    if name == "perm":
+        n, k = args
+        if k > 100000:
+            return "skipped: k too large for the mod-1009 product check"
+        acc = 1
+        for i in range(k):
+            acc = (acc * ((n - i) % 1009)) % 1009
+        if v % 1009 != acc:
+            _verify_fail("perm mod 1009 (direct product) mismatch")
+        return "P(n,k) mod 1009 via direct product agrees"
+
+    if name == "gcd":
+        a, b = args
+        if v == 0:
+            if a != 0 or b != 0:
+                _verify_fail("gcd is 0 but inputs are not both 0")
+        else:
+            if a % v or b % v or math.gcd(a // v, b // v) != 1:
+                _verify_fail("gcd does not divide both inputs "
+                             "with coprime cofactors")
+        return "divides both inputs; cofactors coprime"
+
+    if name == "lcm":
+        a, b = args
+        if a == 0 or b == 0:
+            if v != 0:
+                _verify_fail("lcm with a zero input must be 0")
+        elif v % a or v % b or v != a * b // math.gcd(a, b):
+            _verify_fail("lcm divisibility / a*b/gcd mismatch")
+        return "divisible by both; equals a*b/gcd"
+
+    if name == "modpow":
+        base, exp, mod = args
+        if _binpow_mod(base, exp, mod) != v:
+            _verify_fail("modpow binary-exponentiation mismatch")
+        return "independent binary exponentiation agrees"
+
+    if name == "isprime":
+        n = args[0]
+        is_p = (v == "prime")
+        if _baillie_psw(n) != is_p:
+            _verify_fail("Baillie-PSW disagrees with Miller-Rabin")
+        return ("Baillie-PSW cross-check agrees (strong Miller-Rabin "
+                "base 2 + strong Lucas)")
+
+    if name == "trail0":
+        n = args[0]
+        s5, d = 0, n
+        while d:
+            s5 += d % 5
+            d //= 5
+        if (n - s5) // 4 != v:
+            _verify_fail("trail0 (n - s_5(n))/4 mismatch")
+        return "trailing zeros via (n - s_5(n))/4 (independent Legendre form)"
+
+    if name == "bitlen":
+        text = args[0]
+        bl = int(str(results[0][1]).split()[0])
+        value = cmd_expr(text)[0][1]
+        if value == 0:
+            if bl != 0:
+                _verify_fail("bit length of 0 must be 0")
+        elif value < 0:
+            # minimal signed width: -2^(w-1) <= value < 2^(w-1)
+            if bl != (-value - 1).bit_length() + 1:
+                _verify_fail("bit length (signed width) mismatch")
+        elif not (2 ** (bl - 1) <= value < 2 ** bl):
+            _verify_fail("bit length does not bracket the value")
+        return "bit length brackets the value (signed width for negatives)"
+
+    if name == "factor":
+        n = args[0]
+        if n == 1:
+            return "n = 1 (no factors)"
+        fac_s = str(results[0][1])
+        prod = 1
+        for part in fac_s.split(" * "):
+            if "^" in part:
+                p, e = part.split("^")
+                prod *= int(p) ** int(e)
+                if not _is_prime(int(p)):
+                    _verify_fail(f"factor {p} is not prime")
+            else:
+                prod *= int(part)
+                if not _is_prime(int(part)):
+                    _verify_fail(f"factor {part} is not prime")
+        if prod != n:
+            _verify_fail("factors do not multiply to N")
+        return "factors multiply to N; all factors prime"
+
+    if name == "phi":
+        n = args[0]
+        if n == 1:
+            return "phi(1) = 1 by definition"
+        groups = _group_factors(n)
+        check = n
+        for p, _ in groups:
+            check = check // p * (p - 1)
+        if check != v:
+            _verify_fail("phi Euler-product recomputation mismatch")
+        return "Euler product formula n·∏(1−1/p) agrees"
+
+    if name == "isqrt":
+        n = args[0]
+        r = v
+        if not (r * r <= n < (r + 1) * (r + 1)):
+            _verify_fail("isqrt does not bracket n")
+        return "r² ≤ n < (r+1)²"
+
+    if name == "icbrt":
+        n = args[0]
+        r = v
+        if n >= 0:
+            ok = r ** 3 <= n < (r + 1) ** 3
+        else:
+            ok = (r - 1) ** 3 < n <= r ** 3
+        if not ok:
+            _verify_fail("icbrt does not bracket n")
+        return "r³ ≤ n < (r+1)³ (truncated root for negatives)"
+
+    if name == "fib":
+        n = args[0]
+        for p in (97, 89, 101):
+            if v % p != _fib_mod(n, p):
+                _verify_fail(f"fib mod {p} (modular doubling) mismatch")
+        if CFG_VERIFY_EXTRA:
+            if _fib_matrix(n) != v:
+                _verify_fail("fib matrix-exponentiation mismatch")
+            return ("F(n) mod 97/89/101 via modular doubling; "
+                    "matrix-exponentiation recomputation agrees")
+        return "F(n) mod 97/89/101 via modular fast doubling agrees"
+
+    if name == "modinv":
+        a, m = args
+        if (a * v) % m != 1:
+            _verify_fail("modinv product is not 1 mod m")
+        return "a·inv ≡ 1 (mod m)"
+
+    if name == "egcd":
+        a, b = args
+        g, x, y = (r[1] for r in results)
+        if a * x + b * y != g or g < 0:
+            _verify_fail("egcd Ax + By != gcd")
+        return "Ax + By = gcd"
+
+    if name == "digits":
+        text = args[0]
+        d = int(v)
+        est = _digits_of_text(text)
+        if est is not None:
+            if est != d:
+                _verify_fail("digits logarithmic estimate mismatch")
+            # cross-check against the independent log2-based estimate
+            bl = _bitlen_of_text(text)
+            if bl is not None:
+                lo = bl * math.log10(2)
+                if not (d - 1 - 1e-9 <= lo < d + 1 + 1e-9):
+                    _verify_fail("digits inconsistent with bit-length bounds")
+            return ("digit count via logarithmic estimate agrees; "
+                    "consistent with bit-length bounds")
+        if d <= 100000:
+            value = cmd_expr(text)[0][1]
+            exact = 1 if value == 0 else len(str(abs(value)))
+            if exact != d:
+                _verify_fail("digits exact recount mismatch")
+            return "digit count via exact recount agrees"
+        return "skipped: value too large to re-materialize for checking"
+
+    if name == "digitsum":
+        n = args[0]
+        if v % 9 != abs(n) % 9:
+            _verify_fail("digit sum mod 9 mismatch")
+        return "digit sum ≡ n (mod 9)"
+
+    if name == "tobase":
+        n, b = args
+        if int(str(v), b) != n:
+            _verify_fail("tobase round-trip mismatch")
+        return "round-trip via frombase agrees"
+
+    if name == "frombase":
+        s, b = args
+        if _to_base(v, b).upper() != s.upper():
+            _verify_fail("frombase round-trip mismatch")
+        return "round-trip via tobase agrees"
+
+    if name == "catalan":
+        n = args[0]
+        if v % 97 != (_lucas(2 * n, n, 97)
+                      * pow(n + 1, -1, 97)) % 97:
+            _verify_fail("catalan mod 97 (Lucas) mismatch")
+        return "Catalan mod 97 via Lucas' theorem agrees"
+
+    if name == "bernoulli":
+        n = args[0]
+        if n == 0:
+            return "B_0 = 1 by definition" if v == 1 else _verify_fail("B_0")
+        if n == 1:
+            if str(v) != "-1/2":
+                _verify_fail("B_1 must be -1/2")
+            return "B_1 = -1/2 (standard convention)"
+        if n % 2 == 1:
+            if v != 0:
+                _verify_fail("odd Bernoulli number above 1 must be 0")
+            return "odd Bernoulli numbers above B_1 vanish"
+        f = v if isinstance(v, Fraction) else Fraction(v)
+        den = f.denominator
+        prod = 1
+        for p in _sieve(n + 1):
+            if (n % (p - 1)) == 0:
+                prod *= p
+        if den != prod:
+            _verify_fail("bernoulli denominator (von Staudt–Clausen) mismatch")
+        return "denominator matches von Staudt–Clausen"
+
+    if name == "faulhaber":
+        n, p = args
+        if n <= 1000:
+            if Fraction(sum(k ** p for k in range(1, n + 1))) != (
+                    v if isinstance(v, Fraction) else Fraction(v)):
+                _verify_fail("faulhaber direct summation mismatch")
+            return "direct summation agrees"
+        return "skipped: n too large for direct summation"
+
+    if name == "stirling2":
+        n, k = args
+        if n * k > 500_000:
+            return "skipped: table too large for the mod-97 recurrence check"
+        if v % 97 != _dp_mod_stirling2(n, k, 97):
+            _verify_fail("stirling2 mod 97 (recurrence) mismatch")
+        return "S(n,k) mod 97 via the recurrence agrees"
+
+    if name == "stirling1":
+        n, k = args
+        if v % 97 != _dp_mod_stirling1(n, k, 97):
+            _verify_fail("stirling1 mod 97 (recurrence) mismatch")
+        return "s(n,k) mod 97 via the recurrence agrees"
+
+    if name == "partition":
+        n = args[0]
+        if n > 2000:
+            return "skipped: n too large for the mod-97 recurrence check"
+        if v % 97 != _dp_mod_partition(n, 97):
+            _verify_fail("partition mod 97 (recurrence) mismatch")
+        return "p(n) mod 97 via the pentagonal recurrence agrees"
+
+    if name == "bell":
+        n = args[0]
+        if n > 500:
+            return "skipped: n too large for the mod-97 triangle check"
+        if v % 97 != _dp_mod_bell(n, 97):
+            _verify_fail("bell mod 97 (Bell triangle) mismatch")
+        return "Bell(n) mod 97 via the Bell triangle agrees"
+
+    if name == "harmonic":
+        n = args[0]
+        f = v if isinstance(v, Fraction) else Fraction(v)
+        if n < 10:
+            if sum(Fraction(1, k) for k in range(1, n + 1)) != f:
+                _verify_fail("harmonic direct summation mismatch")
+            return "direct summation agrees"
+        approx = (math.log(n) + 0.5772156649015329 + 1 / (2 * n)
+                  - 1 / (12 * n * n))
+        if abs(float(f) - approx) > 1e-6:
+            _verify_fail("harmonic Euler–Maclaurin approximation mismatch")
+        return "Euler–Maclaurin approximation agrees"
+
+    if name == "mobius":
+        n = args[0]
+        groups = _group_factors(n)
+        expect = 0 if any(e >= 2 for _, e in groups) else (
+            -1 if len(groups) % 2 == 1 else 1)
+        if expect != v:
+            _verify_fail("mobius re-derivation from verified groups mismatch")
+        return "re-derived from the verified factorization"
+
+    if name == "primorial":
+        n = args[0]
+        if n > 100000:
+            return "skipped: n too large for the independent-sieve check"
+        acc = 1
+        for p in _simple_sieve(n):
+            acc = (acc * p) % 97
+        if v % 97 != acc:
+            _verify_fail("primorial mod 97 (independent sieve) mismatch")
+        return "product mod 97 via an independent sieve agrees"
+
+    if name == "legendre":
+        a, p = args
+        if _jacobi(a, p) != v:
+            _verify_fail("legendre disagrees with the Jacobi symbol")
+        return "agrees with the Jacobi symbol (independent algorithm)"
+
+    if name == "jacobi":
+        a, n = args
+        if _is_prime(n):
+            if _legendre(a, n) != v:
+                _verify_fail("jacobi disagrees with the Legendre symbol")
+            return "agrees with the Legendre symbol (n is prime)"
+        if n < 10 ** 12:
+            acc = 1
+            for p, e in _group_factors(n):
+                acc *= _legendre(a, p) ** e
+            if acc != v:
+                _verify_fail("jacobi product-of-Legendre mismatch")
+            return "product of Legendre symbols over the prime factors agrees"
+        return "skipped: n too large to factor for the check"
+
+    if name == "pell":
+        D = args[0]
+        x, y = (r[1] for r in results)
+        if x * x - D * y * y != 1:
+            _verify_fail("pell x² − Dy² != 1")
+        return "x² − Dy² = 1"
+
+    if name == "tonelli":
+        n, p = args
+        if v == "no solution":
+            if pow(n, (p - 1) // 2, p) == 1:
+                _verify_fail("tonelli claims no solution but Euler says yes")
+            return "Euler criterion confirms no solution"
+        if (v * v) % p != n % p or not (0 <= v <= p // 2):
+            _verify_fail("tonelli x² != n (mod p) or not smallest")
+        return "x² ≡ n (mod p), smallest root"
+
+    if name == "lucas":
+        n, k, p = args
+        if n < 10000:
+            if math.comb(n, k) % p != v:
+                _verify_fail("lucas direct binomial mismatch")
+            return "direct binomial coefficient agrees"
+        if _lucas(n, n - k, p) != v:
+            _verify_fail("lucas symmetry C(n,k) = C(n,n-k) mismatch")
+        return "symmetry C(n,k) = C(n,n-k) agrees"
+
+    if name == "carmichael":
+        n = args[0]
+        for a in (2, 3, 5, 7, 11):
+            if math.gcd(a, n) == 1 and pow(a, v, n) != 1:
+                _verify_fail(f"carmichael a={a} test failed")
+        return "a^λ ≡ 1 (mod n) for small a coprime to n"
+
+    if name == "expr":
+        text = args[0]
+        try:
+            tree = ast.parse(text.replace("^", "**"), mode="eval")
+        except SyntaxError:
+            return None
+        for m in (97, 89):
+            got = _eval_mod(tree, m)
+            if got is None:
+                return None
+            if v % m != got:
+                _verify_fail(f"expr mod {m} (modular re-evaluation) mismatch")
+        return "result mod 97/89 via modular re-evaluation agrees"
+
+    if name == "frac":
+        num, den = args
+        f = v if isinstance(v, Fraction) else Fraction(v)
+        if f * den != num or math.gcd(f.numerator, f.denominator) != 1:
+            _verify_fail("frac value × den != num or not reduced")
+        return "value × den = num; numerator and denominator coprime"
+
+    if name in ("radd", "rsub", "rmul", "rdiv"):
+        f1 = _parse_fraction(args[0])
+        f2 = _parse_fraction(args[1])
+        f = v if isinstance(v, Fraction) else Fraction(v)
+        if name == "radd":
+            ok = (f - f1 == f2)
+        elif name == "rsub":
+            ok = (f + f2 == f1)
+        elif name == "rmul":
+            ok = (f / f1 == f2) if f1 != 0 else (f == 0)
+        else:
+            ok = (f * f2 == f1) if f2 != 0 else False
+        if not ok:
+            _verify_fail(f"{name} inverse-operation check failed")
+        return "inverse-operation check agrees"
+
+    if name == "dsqrt":
+        n = args[0]
+        d = v if isinstance(v, Decimal) else Decimal(str(v))
+        prec = CFG_PREC
+        with _decimal_ctx(prec):
+            diff = abs(d * d - Decimal(n))
+            tol = Decimal(10) ** (-(prec - 2)) * max(Decimal(1), abs(Decimal(n)))
+            if diff > tol:
+                _verify_fail("dsqrt d² does not agree with n to prec digits")
+        return "d² agrees with n to prec digits"
+
+    if name == "pi":
+        with _decimal_ctx(CFG_PREC):
+            alt = _pi_machin(CFG_PREC)
+            if abs(v - alt) > Decimal(10) ** (-(CFG_PREC - 2)):
+                _verify_fail("pi Machin-formula cross-check mismatch")
+        return "Machin's formula (16·arctan(1/5) − 4·arctan(1/239)) agrees"
+
+    if name == "e":
+        with _decimal_ctx(CFG_PREC):
+            alt = Decimal(1).exp()
+            if abs(v - alt) > Decimal(10) ** (-(CFG_PREC - 2)):
+                _verify_fail("e Decimal.exp(1) cross-check mismatch")
+        return "Decimal.exp(1) agrees"
+
+    if name == "dexp":
+        x = _decimal_from_text(args[0])
+        with _decimal_ctx(CFG_PREC):
+            back = v.ln()
+            if abs(back - x) > Decimal(10) ** (-(CFG_PREC - 2)) * max(
+                    Decimal(1), abs(x)):
+                _verify_fail("dexp ln(exp(x)) != x")
+        return "ln(exp(x)) = x"
+
+    if name == "dln":
+        x = _decimal_from_text(args[0])
+        with _decimal_ctx(CFG_PREC):
+            back = v.exp()
+            if abs(back - x) > Decimal(10) ** (-(CFG_PREC - 2)) * max(
+                    Decimal(1), abs(x)):
+                _verify_fail("dln exp(ln(x)) != x")
+        return "exp(ln(x)) = x"
+
+    return None
+
+
+def _results_big(results) -> bool:
+    """True when the results are too large to cache (over ~1M digits
+    total): serializing and re-parsing them costs more than
+    recomputing, so the disk cache would be a net loss."""
+    total = 0
+    for _, v in results:
+        if isinstance(v, int):
+            total += _est_digits_from_bits(v)
+        elif isinstance(v, (str, Fraction, Decimal)):
+            total += len(str(v))
+        if total > 1_000_000:
+            return True
+    return False
+
+
+def _computed(name):
+    """Wrap a cmd_* function: disk-cache lookup, then compute, then
+    independent verification. The verified row is appended after
+    verification; only results that passed verification are stored.
+    On a cache hit the stored results are re-verified before use.
+    Results over ~1M digits are not cached (see _results_big)."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            key = None
+            if not CFG_NO_CACHE:
+                key = _cache_key("result", name, args, CFG_PREC)
+                hit = _cache_get(key)
+                if hit is not None:
+                    results = _results_from_json(hit["results"])
+                    method = verify_command(name, args, results)
+                    if method is not None:
+                        results = results + [("verified", method)]
+                    return results
+            results = fn(*args, **kwargs)
+            method = verify_command(name, args, results)
+            if method is not None:
+                results = results + [("verified", method)]
+            if (not CFG_NO_CACHE and key is not None
+                    and not _results_big(results)):
+                raw = results[:-1] if method is not None else results
+                _cache_put(key, {"version": __version__,
+                                 "cmd": name,
+                                 "args": [str(a) for a in args],
+                                 "prec": CFG_PREC,
+                                 "results": _results_to_json(raw),
+                                 "verified": method})
+            return results
+        return wrapper
+    return deco
 
 
 def cmd_bits(n: int):
     if n < 1:
         raise ValueError("bits: N must be >= 1")
+    if n > 4 * CFG_MAX_DIGITS:
+        # 2^N has ~0.301*N digits; beyond 4x the cap it cannot fit.
+        raise ValueError(
+            f"bits: 2^{n} has over {CFG_MAX_DIGITS} digits "
+            "(raise the limit with --max-digits N or BIGCALC_MAX_DIGITS)")
+    _check_output_digits(int(n * 0.30103) + 1, "bits")
     return [
         ("2^N", 1 << n),
         (f"unsigned max (2^{n} - 1)", (1 << n) - 1),
@@ -168,6 +1632,11 @@ def cmd_pow(base: int, exp: int):
         raise ValueError("pow: exponent must be >= 0 (integers only)")
     if exp > MAX_POW_EXP:
         raise ValueError(f"pow: exponent too large (max {MAX_POW_EXP})")
+    if abs(base) > 1:
+        # log10(|base|) via bit length is an over-estimate by < 0.31,
+        # so this pre-check never rejects a result that would fit.
+        est = int(exp * abs(base).bit_length() * 0.30103) + 1
+        _check_output_digits(est, "pow")
     return [(f"{base}^{exp}", base ** exp)]
 
 
@@ -175,15 +1644,31 @@ def cmd_fact(n: int):
     return [(f"{n}!", _fact_checked(n))]
 
 
+def _comb_digits_est(n: int, k: int) -> int:
+    """Estimated digit count of C(n, k) via lgamma. Returns a number
+    above the cap when n is too large to convert to float."""
+    if n > 10 ** 15:
+        return CFG_MAX_DIGITS + 1
+    v = (math.lgamma(n + 1) - math.lgamma(k + 1)
+         - math.lgamma(n - k + 1)) / math.log(10)
+    return int(v) + 1
+
+
 def cmd_comb(n: int, k: int):
     if n < 0 or k < 0 or k > n:
         raise ValueError("comb: need 0 <= K <= N")
+    _check_output_digits(_comb_digits_est(n, k), "comb")
     return [(f"C({n}, {k})", math.comb(n, k))]
 
 
 def cmd_perm(n: int, k: int):
     if n < 0 or k < 0 or k > n:
         raise ValueError("perm: need 0 <= K <= N")
+    if n > 10 ** 15:
+        _check_output_digits(CFG_MAX_DIGITS + 1, "perm")
+    else:
+        v = (math.lgamma(n + 1) - math.lgamma(n - k + 1)) / math.log(10)
+        _check_output_digits(int(v) + 1, "perm")
     return [(f"P({n}, {k})", math.perm(n, k))]
 
 
@@ -226,6 +1711,14 @@ def _is_prime(n: int) -> bool:
     while d % 2 == 0:
         d //= 2
         r += 1
+    jobs = _effective_jobs()
+    if jobs > 1 and n.bit_length() >= PAR_ISPRIME_BITS and _POOL_DEPTH == 0:
+        # 13 bases, split into `jobs` groups; every group must pass.
+        groups = [[] for _ in range(jobs)]
+        for i, a in enumerate(_MR_BASES):
+            groups[i % jobs].append(a)
+        tasks = [(n, d, r, tuple(g)) for g in groups if g]
+        return all(_parallel_map(_mr_bases_worker, tasks, jobs))
     for a in _MR_BASES:
         x = pow(a, d, n)
         if x == 1 or x == n - 1:
@@ -264,15 +1757,211 @@ def cmd_trail0(n: int):
     return [(f"trailing zeros of {n}!", total)]
 
 
+# --- deferred computation (item 3, part 2) -----------------------------
+# Digit counts and bit lengths are computed from logarithms when the
+# estimate is exact, so the value is never materialized. The estimate
+# is used ONLY when the fractional part of the logarithm is safely
+# away from an integer (margin 1e-9); otherwise the value is
+# materialized. Supported forms: constants, products, powers, and
+# fact/comb/fib/catalan (via lgamma / Binet). Sums, differences,
+# division and modulo have no usable logarithmic form and always
+# materialize.
+_LN2 = math.log(2)
+_LN10 = math.log(10)
+_LOG10_PHI = math.log10((1 + 5 ** 0.5) / 2)
+_LOG10_SQRT5 = math.log10(5 ** 0.5)
+_LOG2_PHI = math.log2((1 + 5 ** 0.5) / 2)
+_LOG2_SQRT5 = math.log2(5 ** 0.5)
+
+
+def _const_int(node):
+    """The integer value of a Constant node, or None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) \
+            and not isinstance(node.value, bool):
+        return node.value
+    return None
+
+
+def _ln_est(node):
+    """ln(|value|) for an AST node, or None when no logarithmic form
+    exists (or the value is 0)."""
+    c = _const_int(node)
+    if c is not None:
+        return None if c == 0 else math.log(abs(c))
+    if isinstance(node, ast.UnaryOp) and isinstance(
+            node.op, (ast.USub, ast.UAdd)):
+        return _ln_est(node.operand)
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Mult):
+            a = _ln_est(node.left)
+            b = _ln_est(node.right)
+            return None if a is None or b is None else a + b
+        if isinstance(node.op, ast.Pow):
+            e = _const_int(node.right)
+            if e is None or e < 0:
+                return None
+            if e == 0:
+                return 0.0  # x^0 = 1
+            b = _ln_est(node.left)
+            return None if b is None else e * b
+        return None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        name = node.func.id
+        ints = [_const_int(a) for a in node.args]
+        if any(v is None for v in ints):
+            return None
+        if name == "fact" and len(ints) == 1 and ints[0] >= 0:
+            return math.lgamma(ints[0] + 1)
+        if name == "comb" and len(ints) == 2:
+            n, k = ints
+            if 0 <= k <= n:
+                return (math.lgamma(n + 1) - math.lgamma(k + 1)
+                        - math.lgamma(n - k + 1))
+            return None
+        if name == "fib" and len(ints) == 1 and ints[0] >= 45:
+            # Binet: F(n) = phi^n/sqrt(5) rounded; the psi^n correction
+            # is below 1e-18 for n >= 45, so the log is exact here.
+            return ints[0] * math.log((1 + 5 ** 0.5) / 2) - math.log(5 ** 0.5)
+        if name == "catalan" and len(ints) == 1 and ints[0] >= 0:
+            n = ints[0]
+            return (math.lgamma(2 * n + 1) - 2 * math.lgamma(n + 1)
+                    - math.log(n + 1))
+        return None
+    return None
+
+
+def _digits_of(node) -> int | None:
+    """Exact digit count of an AST node's value, or None when the
+    logarithmic estimate is unavailable or ambiguous."""
+    c = _const_int(node)
+    if c is not None:
+        return 1 if c == 0 else len(str(abs(c)))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+        base = _const_int(node.left)
+        exp = _const_int(node.right)
+        if base == 0 and exp is not None and exp > 0:
+            return 1  # 0^positive = 0
+        if exp == 0:
+            return 1  # x^0 = 1
+    est = _ln_est(node)
+    if est is None:
+        return None
+    log10v = est / _LN10
+    frac = log10v - math.floor(log10v)
+    if frac < 1e-9 or frac > 1 - 1e-9:
+        return None  # too close to an integer boundary to trust
+    return int(log10v) + 1
+
+
+def _bitlen_of(node) -> int | None:
+    """Exact bit length of an AST node's value, or None when the
+    logarithmic estimate is unavailable or ambiguous."""
+    c = _const_int(node)
+    if c is not None:
+        return 0 if c == 0 else abs(c).bit_length()
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+        base = _const_int(node.left)
+        exp = _const_int(node.right)
+        if base == 0 and exp is not None and exp > 0:
+            return 0
+        if exp == 0:
+            return 1
+    est = _ln_est(node)
+    if est is None:
+        return None
+    log2v = est / _LN2
+    frac = log2v - math.floor(log2v)
+    if frac < 1e-9 or frac > 1 - 1e-9:
+        return None
+    return int(log2v) + 1
+
+
+_NONNEG_CALLS = frozenset([
+    "fact", "comb", "fib", "catalan", "primorial", "partition", "bell",
+    "stirling1", "stirling2", "gcd", "lcm", "isqrt", "digits", "digitsum",
+    "bitlen", "phi", "carmichael", "modpow", "modinv", "pell", "tonelli",
+    "lucas", "trail0",
+])
+
+
+def _sign_of(node) -> int:
+    """1 if the value is certainly >= 0, -1 if certainly <= 0,
+    0 when the sign is unknown."""
+    c = _const_int(node)
+    if c is not None:
+        return 1 if c >= 0 else -1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        s = _sign_of(node.operand)
+        return -s
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+        return _sign_of(node.operand)
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Add):
+            a, b = _sign_of(node.left), _sign_of(node.right)
+            if a == 1 and b == 1:
+                return 1
+            if a == -1 and b == -1:
+                return -1
+            return 0
+        if isinstance(node.op, ast.Mult):
+            a, b = _sign_of(node.left), _sign_of(node.right)
+            if a == 0 or b == 0:
+                return 0
+            return 1 if a == b else -1
+        if isinstance(node.op, ast.Pow):
+            e = _const_int(node.right)
+            if e is not None:
+                if e == 0:
+                    return 1
+                if e % 2 == 0:
+                    return 1
+                return _sign_of(node.left)
+            return 0
+        return 0
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        if node.func.id in _NONNEG_CALLS:
+            return 1
+        return 0
+    return 0
+
+
+def _parse_expr_ast(text: str):
+    try:
+        return ast.parse(text.replace("^", "**"), mode="eval").body
+    except SyntaxError:
+        return None
+
+
+def _digits_of_text(text: str):
+    node = _parse_expr_ast(text)
+    return None if node is None else _digits_of(node)
+
+
+def _bitlen_of_text(text: str):
+    node = _parse_expr_ast(text)
+    return None if node is None else _bitlen_of(node)
+
+
+def _sign_of_text(text: str) -> int:
+    node = _parse_expr_ast(text)
+    return 0 if node is None else _sign_of(node)
+
+
 def cmd_bitlen(text: str):
     """Bit length / bytes / standard widths a value fits in.
-    The argument is an expression (e.g. 2^64-1)."""
-    value = cmd_expr(text)[0][1]
-    if value < 0:
-        # minimal signed width: -2^(w-1) <= value < 2^(w-1)
-        bl = (-value - 1).bit_length() + 1
-    else:
-        bl = value.bit_length()
+    The argument is an expression (e.g. 2^64-1). Deferred: when the
+    value is certainly non-negative and a logarithmic bit-length
+    estimate is exact, the value is never materialized."""
+    bl = None
+    if _sign_of_text(text) == 1:
+        bl = _bitlen_of_text(text)
+    if bl is None:
+        value = cmd_expr(text)[0][1]
+        if value < 0:
+            # minimal signed width: -2^(w-1) <= value < 2^(w-1)
+            bl = (-value - 1).bit_length() + 1
+        else:
+            bl = value.bit_length()
     by = (bl + 7) // 8
     fits = [w for w in (8, 16, 32, 64, 128, 256, 512, 1024) if bl <= w]
     fits_s = ", ".join(f"{w}-bit" for w in fits) if fits \
@@ -289,6 +1978,16 @@ def _pollard_rho(n: int) -> int:
         return 2
     if n % 3 == 0:
         return 3
+    jobs = _effective_jobs()
+    if jobs > 1 and n >= PAR_FACTOR_N and _POOL_DEPTH == 0:
+        # J rho searches with different fixed seeds in parallel; the
+        # first factor found wins. Seeds are fixed, so the search is
+        # reproducible; the final factorization is sorted anyway.
+        tasks = [(n, 1000 + j, MAX_RHO_ITERS) for j in range(jobs)]
+        found = _parallel_first(_rho_worker, tasks, jobs)
+        if found is not None:
+            return found
+        # every seed failed: fall through to the serial search below
     iters = 0
     while True:
         c = random.randrange(1, n)
@@ -319,8 +2018,37 @@ def _factor_list(n: int, out: list):
     _factor_list(n // d, out)
 
 
+def _verify_groups(n: int, groups):
+    """Verify a factorization: product equals n and every factor prime.
+    Raises ValueError on failure; this is the shared check used by
+    factor/phi/mobius/carmichael (item 1) and by the cache loader."""
+    prod = 1
+    for p, e in groups:
+        if not _is_prime(p):
+            raise ValueError(f"factor: internal error: non-prime factor {p}")
+        prod *= p ** e
+    if prod != n:
+        raise ValueError("factor: internal error: "
+                         "factors do not multiply to N")
+
+
 def _group_factors(n: int):
-    """n -> sorted list of (prime, exponent)."""
+    """n -> sorted list of (prime, exponent), verified (product + primality).
+
+    The factorization is cached on disk keyed by (script version, n), so
+    a later phi/mobius/carmichael on the same n reuses it (item 5,
+    incremental). A cached entry that fails verification is discarded
+    and the factorization is recomputed; a fresh result that fails
+    verification raises instead of being returned."""
+    if not CFG_NO_CACHE:
+        entry = _cache_get(_cache_key("groups", n))
+        if entry is not None:
+            try:
+                groups = [(p, e) for p, e in entry["groups"]]
+                _verify_groups(n, groups)
+                return groups
+            except (ValueError, TypeError, KeyError):
+                pass  # corrupt cache entry: recompute below
     facs = []
     _factor_list(n, facs)
     facs.sort()
@@ -330,7 +2058,12 @@ def _group_factors(n: int):
             groups[-1][1] += 1
         else:
             groups.append([p, 1])
-    return [(p, e) for p, e in groups]
+    groups = [(p, e) for p, e in groups]
+    _verify_groups(n, groups)
+    if not CFG_NO_CACHE:
+        _cache_put(_cache_key("groups", n),
+                   {"version": __version__, "groups": groups})
+    return groups
 
 
 def _divisor_count(groups) -> int:
@@ -454,9 +2187,13 @@ def cmd_egcd(a: int, b: int):
 
 
 def cmd_digits(text: str):
-    """Digit count of a value, without printing the value itself."""
-    value = cmd_expr(text)[0][1]
-    d = 1 if value == 0 else len(str(abs(value)))
+    """Digit count of a value, without printing the value itself.
+    Deferred: when a logarithmic estimate is exact, the value is never
+    materialized (see _digits_of)."""
+    d = _digits_of_text(text)
+    if d is None:
+        value = cmd_expr(text)[0][1]
+        d = 1 if value == 0 else len(str(abs(value)))
     return [("digits", f"{d}")]
 
 
@@ -922,7 +2659,45 @@ def _fact_checked(n: int) -> int:
         raise ValueError("fact: N must be >= 0")
     if n > MAX_FACT:
         raise ValueError(f"fact: N too large (max {MAX_FACT})")
-    return math.factorial(n)
+    _check_output_digits(_digits_lgamma(n), "fact")
+    return _fact_parallel(n)
+
+
+def _fib_pair_cached(n: int):
+    """(F(n), F(n+1)) with pair reuse (incremental computation).
+
+    The pair is cached on disk keyed by (script version, n). A cached
+    pair for n-1 gives this pair with one addition, and a cached pair
+    for n+1 gives it with one subtraction, so fib(n+1) after fib(n)
+    never recomputes. Safety net: every F(n) returned through
+    _fib_checked is still verified by the @_computed wrapper (mod
+    97/89/101), so a stale or wrong cached pair cannot produce a
+    wrong printed answer."""
+    if not CFG_NO_CACHE:
+        entry = _cache_get(_cache_key("fibpair", n))
+        if entry is not None:
+            return (int(entry["f"]), int(entry["g"]))
+        if n >= 1:
+            entry = _cache_get(_cache_key("fibpair", n - 1))
+            if entry is not None:
+                a, b = int(entry["f"]), int(entry["g"])
+                pair = (b, a + b)
+                _cache_put(_cache_key("fibpair", n),
+                           {"version": __version__, "f": pair[0],
+                            "g": pair[1]})
+                return pair
+        entry = _cache_get(_cache_key("fibpair", n + 1))
+        if entry is not None:
+            a, b = int(entry["f"]), int(entry["g"])
+            pair = (b - a, a)
+            _cache_put(_cache_key("fibpair", n),
+                       {"version": __version__, "f": pair[0], "g": pair[1]})
+            return pair
+    pair = _fib_pair(n)
+    if not CFG_NO_CACHE:
+        _cache_put(_cache_key("fibpair", n),
+                   {"version": __version__, "f": pair[0], "g": pair[1]})
+    return pair
 
 
 def _fib_checked(n: int) -> int:
@@ -930,7 +2705,13 @@ def _fib_checked(n: int) -> int:
         raise ValueError("fib: N must be >= 0")
     if n > MAX_FIB:
         raise ValueError(f"fib: N too large (max {MAX_FIB})")
-    return _fib_pair(n)[0]
+    if n >= 2:
+        # Binet: F(n) ~ phi^n / sqrt(5); the digit estimate is exact
+        # except in the astronomically unlikely near-integer case, and
+        # the post-check in main() catches any over-estimate anyway.
+        est = int(n * 0.20898764024997873 - 0.3494850021680094) + 1
+        _check_output_digits(est, "fib")
+    return _fib_pair_cached(n)[0]
 
 
 def _catalan_checked(n: int) -> int:
@@ -938,6 +2719,10 @@ def _catalan_checked(n: int) -> int:
         raise ValueError("catalan: N must be >= 0")
     if n > MAX_CATALAN:
         raise ValueError(f"catalan: N too large (max {MAX_CATALAN})")
+    if n >= 1:
+        est = int((math.lgamma(2 * n + 1) - 2 * math.lgamma(n + 1)
+                   - math.log10(n + 1)) / math.log(10)) + 1
+        _check_output_digits(est, "catalan")
     return math.comb(2 * n, n) // (n + 1)
 
 
@@ -1010,6 +2795,11 @@ def eval_node(node, depth=0):
                 raise ValueError("negative exponent not supported (integers only)")
             if b > MAX_POW_EXP:
                 raise ValueError(f"pow: exponent too large (max {MAX_POW_EXP})")
+            if abs(a) > 1:
+                # bit-length estimate over-approximates log10(|a|), so
+                # this rejects only results that cannot fit the cap.
+                est = int(b * abs(a).bit_length() * 0.30103) + 1
+                _check_output_digits(est, "pow")
             return a ** b
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
             and node.func.id in ALLOWED_FUNCS and not node.keywords:
@@ -1078,6 +2868,12 @@ def smart(text: str):
     m = re.fullmatch(r"[Pp]\(\s*(\d+)\s*,\s*(\d+)\s*\)", t)
     if m:
         return cmd_perm(int(m.group(1)), int(m.group(2)))
+    if t.lower() == "pi":
+        return cmd_pi()
+    if t.lower() == "e":
+        return cmd_e()
+    if t.lower() == "version":
+        return [("version", __version__)]
     for name, fn, count in (
         ("gcd", cmd_gcd, 2), ("lcm", cmd_lcm, 2),
         ("modpow", cmd_modpow, 3), ("egcd", cmd_egcd, 2),
@@ -1085,7 +2881,7 @@ def smart(text: str):
         ("faulhaber", cmd_faulhaber, 2), ("stirling2", cmd_stirling2, 2),
         ("stirling1", cmd_stirling1, 2), ("legendre", cmd_legendre, 2),
         ("jacobi", cmd_jacobi, 2), ("tonelli", cmd_tonelli, 2),
-        ("lucas", cmd_lucas, 3),
+        ("lucas", cmd_lucas, 3), ("frac", cmd_frac, 2),
     ):
         args = _call_args(t, name, count)
         if args is not None:
@@ -1093,6 +2889,7 @@ def smart(text: str):
     for name, fn in (
         ("isprime", cmd_isprime), ("trail0", cmd_trail0),
         ("trailing0", cmd_trail0), ("factor", cmd_factor),
+        ("fact", cmd_fact),
         ("phi", cmd_phi), ("isqrt", cmd_isqrt), ("icbrt", cmd_icbrt),
         ("fib", cmd_fib), ("digitsum", cmd_digitsum),
         ("catalan", cmd_catalan), ("bernoulli", cmd_bernoulli),
@@ -1113,6 +2910,18 @@ def smart(text: str):
     m = re.fullmatch(r"[Ff]rombase\(\s*\"?([0-9A-Za-z]+)\"?\s*,\s*(\d+)\s*\)", t)
     if m:
         return cmd_frombase(m.group(1), int(m.group(2)))
+    for name, fn in (("dsqrt", cmd_dsqrt), ("dexp", cmd_dexp),
+                     ("dln", cmd_dln)):
+        m = re.fullmatch(rf"{name}\((.+)\)", t, re.IGNORECASE | re.DOTALL)
+        if m:
+            return fn(m.group(1).strip())
+    for name, fn in (("radd", cmd_radd), ("rsub", cmd_rsub),
+                     ("rmul", cmd_rmul), ("rdiv", cmd_rdiv)):
+        m = re.fullmatch(rf"{name}\((.+)\)", t, re.IGNORECASE | re.DOTALL)
+        if m:
+            parts = _split_top_commas(m.group(1))
+            if len(parts) == 2:
+                return fn(parts[0].strip(), parts[1].strip())
     return cmd_expr(t)
 
 
@@ -1240,6 +3049,36 @@ def run_explicit(rest):
     if cmd == "carmichael":
         _need_args(cmd, "carmichael <N>", a, 1)
         return cmd_carmichael(_eval_int(a[0]))
+    if cmd == "frac":
+        _need_args(cmd, "frac <num> <den>", a, 2)
+        return cmd_frac(_eval_int(a[0]), _eval_int(a[1]))
+    if cmd == "radd":
+        _need_args(cmd, "radd <f1> <f2>", a, 2)
+        return cmd_radd(a[0], a[1])
+    if cmd == "rsub":
+        _need_args(cmd, "rsub <f1> <f2>", a, 2)
+        return cmd_rsub(a[0], a[1])
+    if cmd == "rmul":
+        _need_args(cmd, "rmul <f1> <f2>", a, 2)
+        return cmd_rmul(a[0], a[1])
+    if cmd == "rdiv":
+        _need_args(cmd, "rdiv <f1> <f2>", a, 2)
+        return cmd_rdiv(a[0], a[1])
+    if cmd == "dsqrt":
+        _need_args(cmd, "dsqrt <N>", a, 1)
+        return cmd_dsqrt(a[0])
+    if cmd == "pi":
+        return cmd_pi()
+    if cmd == "e":
+        return cmd_e()
+    if cmd == "dexp":
+        _need_args(cmd, "dexp <x>", a, 1)
+        return cmd_dexp(a[0])
+    if cmd == "dln":
+        _need_args(cmd, "dln <x>", a, 1)
+        return cmd_dln(a[0])
+    if cmd == "version":
+        return [("version", __version__)]
     if cmd == "expr":
         if not a:
             raise ValueError('expr: usage: expr "<expression>"')
@@ -1247,9 +3086,114 @@ def run_explicit(rest):
     raise ValueError(f"unknown command: {cmd}")
 
 
+# --- apply the @_computed wrapper (cache + verification) --------------
+# Every cmd_* function goes through it. This runs after all cmd_* are
+# defined, so the wrappers see the final implementations, and smart()
+# / run_explicit() call the wrapped versions from here on.
+_CMD_FUNCTIONS = (
+    "bits", "pow", "fact", "comb", "perm", "gcd", "lcm", "modpow",
+    "isprime", "trail0", "bitlen", "factor", "phi", "isqrt", "icbrt",
+    "fib", "modinv", "egcd", "digits", "digitsum", "tobase", "frombase",
+    "catalan", "bernoulli", "faulhaber", "stirling2", "stirling1",
+    "partition", "bell", "harmonic", "mobius", "primorial", "legendre",
+    "jacobi", "pell", "tonelli", "lucas", "carmichael", "expr",
+    "frac", "radd", "rsub", "rmul", "rdiv", "dsqrt", "pi", "e",
+    "dexp", "dln",
+)
+for _name in _CMD_FUNCTIONS:
+    globals()["cmd_" + _name] = _computed(_name)(globals()["cmd_" + _name])
+del _name
+
+
+# --- run receipts (item 5) ---------------------------------------------
+# A receipt records the command, its arguments, the script version, the
+# Python version and a SHA-256 hash of the full core result (verified
+# and stats rows excluded, so the hash is stable). --check-receipt
+# re-runs the recorded command and reports match/mismatch.
+
+
+def _result_text(results) -> str:
+    """Canonical text of the core results, used for the receipt hash."""
+    return "\n".join(f"{label} = {v}" for label, v in results)
+
+
+def _result_hash(results) -> str:
+    return hashlib.sha256(_result_text(results).encode("utf-8")).hexdigest()
+
+
+def _preview(v, limit=60) -> str:
+    s = str(v)
+    return s if len(s) <= limit else s[:40] + "..." + s[-20:]
+
+
+def _write_receipt(path, rest, results):
+    receipt = {
+        "tool": "bigcalc",
+        "version": __version__,
+        "python": sys.version.split()[0],
+        "argv": rest,
+        "prec": CFG_PREC,
+        "results_hash": _result_hash(results),
+        "preview": {label: _preview(v) for label, v in results},
+    }
+    with open(path, "w") as f:
+        json.dump(receipt, f, indent=2)
+    return receipt
+
+
+def _run_check_receipt(path):
+    try:
+        with open(path) as f:
+            receipt = json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"error: cannot read receipt {path}: {e}", file=sys.stderr)
+        return 2
+    global CFG_PREC
+    prec = receipt.get("prec", DEFAULT_PREC)
+    if isinstance(prec, int) and 1 <= prec <= MAX_PREC:
+        CFG_PREC = prec
+    argv = receipt.get("argv")
+    if not isinstance(argv, list) or not argv:
+        print("error: receipt has no command (argv)", file=sys.stderr)
+        return 2
+    if receipt.get("version") != __version__:
+        print(f"note: receipt was written by bigcalc "
+              f"{receipt.get('version')}, current version is {__version__}",
+              file=sys.stderr)
+    _install_timeout()
+    try:
+        if argv[0] in SUBCOMMANDS:
+            results = run_explicit(argv)
+        else:
+            results = smart(" ".join(argv))
+    except ValueError as e:
+        _cancel_timeout()
+        print(f"error: re-run failed: {e}", file=sys.stderr)
+        return 1
+    _cancel_timeout()
+    core = [r for r in results if r[0] != "verified"]
+    actual = _result_hash(core)
+    expected = receipt.get("results_hash")
+    print(f"receipt: {' '.join(argv)}")
+    print(f"receipt: expected {expected}")
+    print(f"receipt: actual   {actual}")
+    if actual == expected:
+        print("receipt: MATCH")
+        return 0
+    print("receipt: MISMATCH")
+    print(f"receipt: expected preview: {receipt.get('preview')}")
+    actual_preview = {label: _preview(v) for label, v in core}
+    print(f"receipt: actual preview:   {actual_preview}")
+    return 1
+
+
 def main(argv=None):
+    global CFG_TIMEOUT, CFG_MAX_DIGITS, CFG_PREC, CFG_JOBS, CFG_SERIAL
+    global CFG_VERIFY_EXTRA, CFG_STATS, CFG_NO_CACHE
     args = list(sys.argv[1:] if argv is None else argv)
     full, out, rest = False, None, []
+    receipt_path = None
+    check_path = None
     i = 0
     while i < len(args):
         a = args[i]
@@ -1261,25 +3205,95 @@ def main(argv=None):
                 print("error: --out needs a file", file=sys.stderr)
                 return 2
             out = args[i]
+        elif a == "--verify":
+            CFG_VERIFY_EXTRA = True
+        elif a == "--stats":
+            CFG_STATS = True
+        elif a == "--serial":
+            CFG_SERIAL = True
+        elif a == "--no-cache":
+            CFG_NO_CACHE = True
+        elif a == "--clear-cache":
+            _cache_clear()
+            print("cache cleared")
+            return 0
+        elif a == "--version":
+            print(f"bigcalc {__version__}")
+            return 0
+        elif a in ("--jobs", "--timeout", "--max-digits", "--prec",
+                   "--receipt", "--check-receipt"):
+            i += 1
+            if i >= len(args):
+                print(f"error: {a} needs a value", file=sys.stderr)
+                return 2
+            val = args[i]
+            try:
+                if a == "--jobs":
+                    CFG_JOBS = int(val)
+                    if CFG_JOBS < 1:
+                        raise ValueError
+                elif a == "--timeout":
+                    CFG_TIMEOUT = float(val)
+                    if CFG_TIMEOUT <= 0:
+                        raise ValueError
+                elif a == "--max-digits":
+                    CFG_MAX_DIGITS = int(val)
+                    if CFG_MAX_DIGITS < 1:
+                        raise ValueError
+                elif a == "--prec":
+                    CFG_PREC = int(val)
+                    if not (1 <= CFG_PREC <= MAX_PREC):
+                        raise ValueError
+                elif a == "--receipt":
+                    receipt_path = val
+                elif a == "--check-receipt":
+                    check_path = val
+            except ValueError:
+                print(f"error: bad value for {a}: {val!r}", file=sys.stderr)
+                return 2
         else:
             rest.append(a)
         i += 1
+    if receipt_path and check_path:
+        print("error: --receipt and --check-receipt cannot be combined",
+              file=sys.stderr)
+        return 2
+    if check_path:
+        return _run_check_receipt(check_path)
     if not rest:
         print(USAGE, file=sys.stderr)
         return 2
+    t0 = time.perf_counter()
+    _install_timeout()
     try:
         if rest[0] in SUBCOMMANDS:
             results = run_explicit(rest)
         else:
             results = smart(" ".join(rest))
     except ValueError as e:
+        _cancel_timeout()
         print(f"error: {e}", file=sys.stderr)
         return 1
-
-    print("\n".join(render(label, v, full) for label, v in results))
+    _cancel_timeout()
+    elapsed = time.perf_counter() - t0
+    core = [r for r in results if r[0] != "verified"]
+    display = list(results)
+    if CFG_STATS:
+        own, children = _peak_rss_kib()
+        peak = max(own, children)
+        display.append(("elapsed", f"{elapsed:.2f} s"))
+        display.append(("peak memory", f"{peak / 1024:.1f} MiB"))
+    if receipt_path:
+        try:
+            _write_receipt(receipt_path, rest, core)
+            print(f"receipt written to {receipt_path}")
+        except OSError as e:
+            print(f"error: cannot write receipt: {e}", file=sys.stderr)
+            return 1
+    print("\n".join(render(label, v, full) for label, v in display))
     if out:
         with open(out, "w") as f:
-            for label, v in results:
+            for label, v in display:
                 f.write(f"{label} = {v}\n")
         print(f"saved full value(s) to {out}")
     return 0

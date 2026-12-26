@@ -1,6 +1,6 @@
 ---
 name: big-number-calc
-description: 'Compute huge integers exactly: 64/128/1024-bit maxima (2^N-1), powers, factorials, binomial coefficients, permutations, digit counts, modpow, GCD/LCM, primality (Miller-Rabin), trailing zeros, bit lengths, factorization, Euler totient, integer roots, Fibonacci, modular inverses, extended GCD, digit sums, base conversion, Catalan numbers. Research-level: Bernoulli numbers, Faulhaber sums, Stirling/partition/Bell numbers, harmonic numbers, Möbius, primorial, Legendre/Jacobi symbols, Pell equation, Tonelli-Shanks, Lucas theorem, Carmichael function. Also explains 5 graduate-level formulas (variational free energy, tensor optimization, Lindblad, HJB, information geometry). Use when asked "what is the 64-bit max?", "how many digits is 100!?", "is this number prime?", or to explain one of those five formulas. Input can be short, like `128`, `2^64-1`, `100!`. Never answer from memory; always run the script.'
+description: 'Compute huge integers exactly: 64/128/1024-bit maxima (2^N-1), powers, factorials, binomial coefficients, permutations, digit counts, modpow, GCD/LCM, primality (Miller-Rabin), trailing zeros, bit lengths, factorization, Euler totient, integer roots, Fibonacci, modular inverses, extended GCD, digit sums, base conversion, Catalan numbers. Research-level: Bernoulli numbers, Faulhaber sums, Stirling/partition/Bell numbers, harmonic numbers, Möbius, primorial, Legendre/Jacobi symbols, Pell equation, Tonelli-Shanks, Lucas theorem, Carmichael function. Also explains 5 graduate-level formulas (variational free energy, tensor optimization, Lindblad, HJB, information geometry). Use when asked "what is the 64-bit max?", "how many digits is 100!?", "is this number prime?", or to explain one of those five formulas. Input can be short, like `128`, `2^64-1`, `100!`. Never answer from memory; always run the script. Fractions and 50-digit decimals (pi, e, sqrt, exp, ln); every result is independently verified.'
 ---
 
 # Big Number Calc
@@ -101,6 +101,9 @@ python3 <skill-dir>/scripts/bigcalc.py <input>
 - `tonelli(2,7)` — smallest x with x² ≡ n (mod p), or "no solution"
 - `lucas(1000,500,7)` — binomial coefficient C(n,k) mod p via Lucas' theorem
 - `carmichael(561)` — Carmichael function λ(n)
+- `frac(12,18)` — exact fraction 12/18 reduced to 2/3
+- `radd(3/4,1/2)` / `rsub(3/4,1/2)` / `rmul(3/4,1/2)` / `rdiv(3/4,1/2)` — exact rational arithmetic (5/4, 1/4, 3/8, 3/2)
+- `dsqrt(2)` — square root to 50 significant digits (default precision), `pi`, `e` — pi and e to 50 digits, `dexp(1)` — e^x, `dln(2)` — natural log; `pi`/`e` are also accepted as arguments (`dexp(pi)` = e^π)
 
 ## Usage (explicit form)
 
@@ -141,16 +144,135 @@ Numeric arguments can be expressions too (e.g. `factor 2^64-1`, `isqrt 10^100`, 
 - `tonelli <N> <P>` — smallest x with x² ≡ n (mod p), p odd prime; "no solution" when none exists.
 - `lucas <N> <K> <P>` — C(n,k) mod p via Lucas' theorem, p prime ≤ 1,000,000.
 - `carmichael <N>` — Carmichael function λ(n) (N < 10^30).
+- `frac <num> <den>` — exact fraction num/den, reduced (denominator ≠ 0).
+- `radd <f1> <f2>` / `rsub <f1> <f2>` / `rmul <f1> <f2>` / `rdiv <f1> <f2>` — exact rational arithmetic. Each operand is a fraction like `3/4`, an integer, or a decimal like `1.5`; division by zero errors.
+- `dsqrt <N>` — square root as a Decimal with CFG_PREC significant digits (default 50; `pi`/`e` accepted as the argument).
+- `pi` / `e` — pi (Chudnovsky series) and e (1/k! series) as Decimals with CFG_PREC significant digits.
+- `dexp <x>` — e^x as a Decimal; `dln <x>` — natural log (x > 0). `pi`/`e` accepted as arguments.
+- `version` — print the script version (also `--version`).
 - `expr "<expression>"` — integer expression. `+ - * // % **` and parentheses, plus `fact(n)`, `comb(n,k)`, `perm(n,k)`, `gcd(a,b)`, `lcm(a,b)`, `modpow(a,b,m)`, `fib(n)`, `isqrt(n)`, `icbrt(n)`, `catalan(n)`, `digitsum(n)`, `digits(n)`, `phi(n)`, `stirling2(n,k)`, `stirling1(n,k)`, `partition(n)`, `bell(n)`, `mobius(n)`, `primorial(n)`, `legendre(a,p)`, `jacobi(a,n)`, `carmichael(n)`, `lucas(n,k,p)`. `/` (float division) is not allowed. The caps listed above apply inside expressions too (e.g. `fact` ≤ 1,000,000, `phi` < 10^30). An expression is also capped at 10,000 characters and 100 nesting levels (a long flat a+b+c+… chain counts toward the nesting levels, since + groups left-to-right).
 
 ## Options
 
 - `--full` — print very long values in full.
 - `--out <file>` — save the exact full value(s) to a file.
+- `--verify` — also run the expensive full re-computation checks (product-tree recomputation for `fact`, matrix exponentiation for `fib`, binary exponentiation for `pow`, factorial-ratio for `comb` when n ≤ 10000). Off by default; the cheap always-on checks still run.
+- `--stats` — append `elapsed` (wall-clock seconds) and `peak memory` (MiB, this process + waited-for workers) rows to the output.
+- `--timeout <seconds>` — wall-clock limit per run (default 300; env `BIGCALC_TIMEOUT`). A run that exceeds it fails with `time limit exceeded`.
+- `--max-digits <N>` — cap on the digit count of any computed integer result (default 10,000,000; env `BIGCALC_MAX_DIGITS`). Estimated digit counts are checked before computing where feasible, so an over-cap request fails fast without computing.
+- `--prec <N>` — significant digits for Decimal results (default 50, max 1000; env `BIGCALC_PREC`).
+- `--jobs <N>` — worker count for parallel computation (default: os.cpu_count(); env `BIGCALC_JOBS`). `--serial` forces serial execution.
+- `--no-cache` — disable the disk cache (results are still verified). `--clear-cache` — delete all cached results and exit.
+- `--receipt <file>` — write a JSON run receipt (command, arguments, script version, Python version, SHA-256 hash of the full result). `--check-receipt <file>` — re-run the recorded command and report MATCH/MISMATCH.
+- `--version` — print the script version and exit.
+
+## Independent verification
+
+Every result carries a `verified:` row naming the independent check that was run on it. A check that fails raises `verification failed` instead of printing a wrong answer — a failed verification is a hard error, never a warning. Checks are cheap relative to the computation; the expensive full re-computations run only with `--verify`.
+
+| Command | Always-on check | `--verify` extra |
+| --- | --- | --- |
+| `bits` | identities: unsigned max + 1 = 2^N; signed max + 1 = 2^(N-1) | — |
+| `pow` | digit-count estimate + result mod 97/89 | independent binary exponentiation recomputation |
+| `fact` | digit count via lgamma; trailing zeros via Legendre's formula | product-tree recomputation |
+| `comb` | C(n,k) mod 97 via Lucas' theorem | factorial-ratio recomputation (n ≤ 10000) |
+| `perm` | P(n,k) mod 1009 via direct product | — |
+| `gcd` | divides both inputs; cofactors coprime | — |
+| `lcm` | divisible by both; equals a·b/gcd | — |
+| `modpow` | independent binary exponentiation | — |
+| `isprime` | Baillie-PSW cross-check (strong Miller-Rabin base 2 + strong Lucas) | — |
+| `trail0` | (n − s₅(n))/4, an independent form of Legendre's formula | — |
+| `bitlen` | bit length brackets the value (signed width for negatives) | — |
+| `factor` | factors multiply to N; all factors prime | — |
+| `phi` | Euler product formula n·∏(1−1/p) | — |
+| `isqrt` / `icbrt` | r² ≤ n < (r+1)² / r³ ≤ n < (r+1)³ | — |
+| `fib` | F(n) mod 97/89/101 via modular fast doubling | matrix-exponentiation recomputation |
+| `modinv` | a·inv ≡ 1 (mod m) | — |
+| `egcd` | Ax + By = gcd | — |
+| `digits` | logarithmic estimate + consistency with bit-length bounds; exact recount when the value is small enough | — |
+| `digitsum` | digit sum ≡ n (mod 9) | — |
+| `tobase` / `frombase` | round-trip through the other direction | — |
+| `catalan` | Catalan mod 97 via Lucas' theorem | — |
+| `bernoulli` | denominator matches von Staudt–Clausen | — |
+| `faulhaber` | direct summation (n ≤ 1000) | — |
+| `stirling2` / `stirling1` | mod 97 via the recurrence (table ≤ 500,000 cells) | — |
+| `partition` | p(n) mod 97 via the pentagonal recurrence (n ≤ 2000) | — |
+| `bell` | Bell(n) mod 97 via the Bell triangle (n ≤ 500) | — |
+| `harmonic` | direct summation (n < 10) or Euler–Maclaurin approximation | — |
+| `mobius` | re-derived from the verified factorization | — |
+| `primorial` | product mod 97 via an independent sieve (n ≤ 100000) | — |
+| `legendre` / `jacobi` | agrees with the Jacobi / Legendre symbol (independent algorithm) | — |
+| `pell` | x² − Dy² = 1 | — |
+| `tonelli` | x² ≡ n (mod p), smallest root; Euler criterion for "no solution" | — |
+| `lucas` | direct binomial (n < 10000) or symmetry C(n,k) = C(n,n−k) | — |
+| `carmichael` | a^λ ≡ 1 (mod n) for small a coprime to n | — |
+| `expr` | result mod 97/89 via modular re-evaluation (+, −, *, ** only) | — |
+| `frac` | value × den = num; numerator and denominator coprime | — |
+| `radd` / `rsub` / `rmul` / `rdiv` | inverse-operation check | — |
+| `dsqrt` | d² agrees with n to prec digits | — |
+| `pi` | Machin's formula (16·arctan(1/5) − 4·arctan(1/239)) agrees | — |
+| `e` | Decimal.exp(1) agrees | — |
+| `dexp` / `dln` | ln(exp(x)) = x / exp(ln(x)) = x | — |
+
+When no check applies (e.g. a check would need the full value materialized, or the table is too large), the row says `skipped: ...` and names the reason. The shared factorization used by `factor`/`phi`/`mobius`/`carmichael` is itself verified at the source (product equals N, every factor prime) before it is used or cached.
+
+## Time and memory limits
+
+- **Timeout**: 300 seconds of wall clock per run by default (`--timeout <seconds>` or `BIGCALC_TIMEOUT`). It covers the whole run, including parallel workers and `--verify` re-computation. All documented examples pass with the default.
+- **Output-size limit**: 10,000,000 digits by default (`--max-digits <N>` or `BIGCALC_MAX_DIGITS`). Estimated digit counts are checked before computing where feasible (factorial/power via logarithms); a request over the cap fails with a clean error naming the limit instead of computing.
+- **Stats**: `--stats` appends `elapsed` and `peak memory` (MiB) rows, measured with `time.perf_counter` and `resource.getrusage` (this process plus waited-for workers).
+
+## Rational numbers and high-precision decimals
+
+Stdlib only (`fractions.Fraction`, `decimal.Decimal`); no floats are used for results.
+
+- **Exact rationals**: `frac <num> <den>` builds a reduced fraction; `radd`/`rsub`/`rmul`/`rdiv` do exact arithmetic on fractions (`3/4`, integers, or decimals like `1.5` as operands). Results print as a reduced fraction (`5/4`) or an integer.
+- **High-precision decimals**: `dsqrt`, `pi`, `e`, `dexp`, `dln` return Decimals with `--prec` significant digits (default 50, max 1000). Internally 10 guard digits are kept, so the reported digits are correctly rounded. `pi` uses the Chudnovsky series, `e` the 1/k! series; `dsqrt`/`dexp`/`dln` use Decimal's own operations. Known values check out: pi, sqrt(2), and e to 50 digits.
+- The 3-point output style applies where it fits: `value` + `digits` (significant digits for Decimals, numerator+denominator digits for fractions).
+
+## Reproducibility
+
+- **No unseeded randomness.** Pollard's rho uses a fixed seed (0); parallel rho searches use fixed seeds (1000+j). Nothing depends on wall-clock time, hash order, or dict ordering.
+- **Run receipts**: `--receipt <file>` writes a JSON receipt with the command, arguments, script version, Python version, precision, and a SHA-256 hash of the full result. `--check-receipt <file>` re-runs the recorded command and reports MATCH or MISMATCH. The hash covers the core results only (not the `verified:` or `--stats` rows), so it is stable across runs.
+- **Version**: `version` (or `--version`) prints the script version.
+- **Cache presence and worker count never change results.** See the next two sections.
+
+## Adaptive parallel processing
+
+The script switches between serial and parallel automatically, by problem size and `os.cpu_count()`. Small inputs stay serial (pool startup and pickling big ints cost more than the computation); large inputs use workers. Stdlib `multiprocessing` only (fork). If worker creation fails, it falls back to serial and logs it. Results are identical regardless of worker count (order-independent combining, e.g. product trees). The timeout applies to the whole run; the memory limit accounts for all workers (peak memory reports this process plus waited-for workers).
+
+| Command | Parallelized | Threshold |
+| --- | --- | --- |
+| `fact` | interval product tree | n ≥ 200,000 |
+| `primorial` | interval products over prime chunks | n ≥ 200,000 |
+| `isprime` | Miller-Rabin bases in parallel | bit length ≥ 2048 |
+| `factor` | multiple Pollard's rho seeds in parallel (first factor wins) | n ≥ 10^18 |
+
+**Not parallelized, and why**: sequential recurrences cannot be split without changing the algorithm — `fib` (fast doubling is a dependent chain), `stirling1`/`stirling2`/`partition`/`bell` (row-by-row DP tables), `harmonic` (sequential Fraction accumulation), `bernoulli` (Akiyama–Tanigawa recurrence), `pell` (continued-fraction convergents). `comb`/`perm`/`catalan` use C-optimized `math.comb`/`math.factorial` directly, so a pool would only add overhead.
+
+**Flags**: `--jobs <N>` forces a worker count; `--serial` forces serial execution. On a ~1.5-core VM the speedup is small — correctness (serial == parallel on all documented examples) is the pass criterion, not speed.
+
+## Deferred computation
+
+Parts of a result that are not needed are never computed.
+
+- `digits(<expression>)` computes only the digit count, without materializing the value: `digits(2^1000000)` answers 301030 from logarithms. The same idea covers `fact`/`comb`/`fib`/`catalan` in expressions (via lgamma / Binet), products, and powers. `bitlen(<expression>)` likewise uses a logarithmic bit-length estimate when the value is certainly non-negative.
+- The logarithmic estimate is used only when its fractional part is safely away from an integer (margin 1e-9); otherwise the value is materialized. Sums, differences, division, and modulo have no usable logarithmic form and always materialize.
+- Expression parts whose value is not needed are not evaluated: `digits(...)` never evaluates the value at all when the estimate is exact.
+
+## Incremental computation
+
+Repeated work is reused, never recomputed.
+
+- **Disk cache** (default `~/.cache/bigcalc`, or `BIGCALC_CACHE_DIR`): results are cached keyed by command + arguments + precision + script version. Re-running the same command returns the cached result. `--no-cache` disables it; `--clear-cache` deletes all cached results. Entries from an older script version never match. Only results that passed verification are stored, and a cached result is re-verified before use. Results over ~1,000,000 digits are not cached: serializing and re-parsing them costs more than recomputing.
+- **Shared factorization**: `factor(360)` caches the factorization, so a later `phi(360)`, `mobius(360)`, or `carmichael(360)` reuses it instead of factoring again.
+- **Fibonacci pairs**: `fib(n)` caches the (F(n), F(n+1)) pair, so `fib(n+1)` reuses the previous result.
 
 ## Reading the output
 
 Integer results show `value` (exact value), `digits` (digit count), and `sci` (scientific notation). Values over 200 digits show only the first 40 and last 20 digits. Other commands show their own named fields instead: `factor` shows factorization, divisor count, divisor sum, and φ; `isprime` shows result and method; `egcd` shows gcd, x, and y; `bitlen` shows bit length, bytes, and which widths fit; `tobase`/`frombase` and fraction results (Bernoulli, Faulhaber, harmonic) show a single value.
+
+Every result also carries a `verified:` row naming the independent check that was run (see "Independent verification" above). With `--stats` two more rows appear: `elapsed` and `peak memory`.
 
 There is no mathematical limit on digit count (Python arbitrary precision). The practical ceiling is memory and time: measured 2^10000000 (3,010,300 digits) in about 2 seconds, 1000000! (5,565,709 digits) in about 28 seconds. Larger values are computable but take more time and memory.
 
