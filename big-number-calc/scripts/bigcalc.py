@@ -84,7 +84,7 @@ import time
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 
 # --- configuration (flags override env vars override these defaults) ---
 DEFAULT_TIMEOUT = 300.0      # seconds of wall clock per run
@@ -505,6 +505,8 @@ def _cache_get(key):
             entry = json.load(f)
     except (OSError, ValueError):
         return None
+    if not isinstance(entry, dict):
+        return None  # not an object (list, string, number): corrupt, ignore
     if entry.get("version") != __version__:
         return None  # written by another script version: never use it
     return entry
@@ -556,6 +558,37 @@ def _results_from_json(stored):
         else:
             out.append((label, s))
     return out
+
+
+def _results_entry_valid(entry):
+    """True when a cached result entry is well-formed: a dict with a
+    non-empty results list of [label, kind, value-string] triples
+    whose values parse for their kind. Anything else is a corrupt
+    cache entry to discard (recompute), never a computation failure."""
+    if not isinstance(entry, dict):
+        return False
+    results = entry.get("results")
+    if not isinstance(results, list) or not results:
+        return False
+    for item in results:
+        if not isinstance(item, list) or len(item) != 3:
+            return False
+        label, kind, s = item
+        if not isinstance(label, str) or not isinstance(s, str):
+            return False
+        if kind == "int":
+            try:
+                int(s)
+            except ValueError:
+                return False
+        elif kind == "dec":
+            try:
+                Decimal(s)
+            except Exception:
+                return False
+        elif kind != "str":
+            return False
+    return True
 
 
 
@@ -952,24 +985,31 @@ def _baillie_psw(n: int) -> bool:
     return _strong_lucas_prp(n)
 
 
-def _eval_const_int(node):
+def _eval_const_int(node, cap_bits=10 ** 6):
     """Exact integer value of a small constant-only subtree, or None.
     Used for exponents in the modular evaluator: an exponent must NOT
     be reduced mod m (pow(a, b % m, m) != pow(a, b, m) in general).
-    Returns None when the subtree is not constant-only or the value
-    would be too large to be a useful exponent (bit length > 10^6)."""
+    It also evaluates //, %, and calls to the allowed functions, so
+    the modular evaluator can cover the whole expression language.
+    cap_bits bounds the returned value's size (None = no cap); the
+    modular evaluator passes None because it reduces mod m at once,
+    while the exponent use keeps the default cap.
+    Returns None when the subtree is not constant-only, a function
+    call fails, or the value would exceed cap_bits."""
     if isinstance(node, ast.Constant) and isinstance(node.value, int) \
             and not isinstance(node.value, bool):
-        return node.value if abs(node.value).bit_length() <= 10 ** 6 else None
+        v = node.value
+        return v if cap_bits is None or abs(v).bit_length() <= cap_bits else None
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        v = _eval_const_int(node.operand)
+        v = _eval_const_int(node.operand, cap_bits)
         if v is None:
             return None
         return -v if isinstance(node.op, ast.USub) else v
     if isinstance(node, ast.BinOp) and isinstance(
-            node.op, (ast.Add, ast.Sub, ast.Mult, ast.Pow)):
-        a = _eval_const_int(node.left)
-        b = _eval_const_int(node.right)
+            node.op, (ast.Add, ast.Sub, ast.Mult, ast.Pow,
+                      ast.FloorDiv, ast.Mod)):
+        a = _eval_const_int(node.left, cap_bits)
+        b = _eval_const_int(node.right, cap_bits)
         if a is None or b is None:
             return None
         try:
@@ -979,19 +1019,47 @@ def _eval_const_int(node):
                 v = a - b
             elif isinstance(node.op, ast.Mult):
                 v = a * b
+            elif isinstance(node.op, ast.FloorDiv):
+                if b == 0:
+                    return None
+                v = a // b
+            elif isinstance(node.op, ast.Mod):
+                if b == 0:
+                    return None
+                v = a % b
             else:
                 if b < 0 or b > 10 ** 6:
                     return None
                 v = a ** b
         except (ValueError, OverflowError):
             return None
-        return v if abs(v).bit_length() <= 10 ** 6 else None
+        return v if cap_bits is None or abs(v).bit_length() <= cap_bits else None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+            and node.func.id in ALLOWED_FUNCS and not node.keywords:
+        args = []
+        for a in node.args:
+            v = _eval_const_int(a, cap_bits)
+            if v is None:
+                return None
+            args.append(v)
+        try:
+            v = ALLOWED_FUNCS[node.func.id](*args)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if not isinstance(v, int) or isinstance(v, bool):
+            return None
+        return v if cap_bits is None or abs(v).bit_length() <= cap_bits else None
     return None
 
 
 def _eval_mod(node, m: int):
-    """Evaluate an AST node modulo m (only +, -, *, **, int constants).
-    Returns None when the expression uses anything else."""
+    """Evaluate an AST node modulo m (+, -, *, **, //, %, int constants,
+    and calls whose arguments are constant-only). // and % need the
+    exact operand values, and a call's value mod m cannot be derived
+    from its arguments mod m, so those are evaluated exactly (with no
+    size cap: the result is reduced mod m at once) and then reduced.
+    Returns None when the expression uses anything else, or an exact
+    value is unavailable (e.g. a huge exponent)."""
     if isinstance(node, ast.Expression):
         return _eval_mod(node.body, m)
     if isinstance(node, ast.Constant) and isinstance(node.value, int) \
@@ -1020,6 +1088,20 @@ def _eval_mod(node, m: int):
         if isinstance(node.op, ast.Sub):
             return (a - b) % m
         return (a * b) % m
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.FloorDiv, ast.Mod)):
+        a = _eval_const_int(node.left, cap_bits=None)
+        b = _eval_const_int(node.right, cap_bits=None)
+        if a is None or b is None or b == 0:
+            return None
+        if isinstance(node.op, ast.FloorDiv):
+            return (a // b) % m
+        return (a % b) % m
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+            and node.func.id in ALLOWED_FUNCS and not node.keywords:
+        v = _eval_const_int(node, cap_bits=None)
+        if v is None:
+            return None
+        return v % m
     return None
 
 
@@ -1098,6 +1180,45 @@ def _simple_sieve(n: int):
             start = i * i // 2
             sieve[start:size:step] = b"\x00" * ((size - 1 - start) // step + 1)
     return [2] + [2 * i + 1 for i in range(1, size) if sieve[i]]
+
+
+def _vp_fact(n: int, p: int) -> int:
+    """Exponent of the prime p in n! (Legendre's formula)."""
+    v = 0
+    while n:
+        n //= p
+        v += n
+    return v
+
+
+def _factmod(n: int, p: int) -> int:
+    """n! with all factors of p removed, mod p (p prime).
+
+    A full block of p consecutive integers coprime to p multiplies
+    to -1 mod p (Wilson), so f(n) = f(n//p) * (-1)^(n//p) * (n%p)!."""
+    if n == 0:
+        return 1
+    res = _factmod(n // p, p)
+    if (n // p) % 2 == 1:
+        res = (-res) % p
+    small = 1
+    for i in range(2, n % p + 1):
+        small = small * i % p
+    return res * small % p
+
+
+def _binom_mod_prime(n: int, k: int, p: int) -> int:
+    """C(n, k) mod p (p prime) by the factorial method: the p-adic
+    valuation of the binomial coefficient plus the p-free factorials.
+    Independent of Lucas' theorem (digit-based), so it cross-checks
+    the lucas command without reusing its algorithm."""
+    if k < 0 or k > n:
+        return 0
+    e = _vp_fact(n, p) - _vp_fact(k, p) - _vp_fact(n - k, p)
+    if e > 0:
+        return 0
+    return (_factmod(n, p) * pow(_factmod(k, p), -1, p)
+            * pow(_factmod(n - k, p), -1, p)) % p
 
 
 def _check_digits_row(results, expect, what):
@@ -1180,6 +1301,8 @@ def verify_command(name, args, results):
 
     if name == "gcd":
         a, b = args
+        if v < 0:
+            _verify_fail("gcd must be non-negative")
         if v == 0:
             if a != 0 or b != 0:
                 _verify_fail("gcd is 0 but inputs are not both 0")
@@ -1187,7 +1310,7 @@ def verify_command(name, args, results):
             if a % v or b % v or math.gcd(a // v, b // v) != 1:
                 _verify_fail("gcd does not divide both inputs "
                              "with coprime cofactors")
-        return "divides both inputs; cofactors coprime"
+        return "divides both inputs; cofactors coprime; non-negative"
 
     if name == "lcm":
         a, b = args
@@ -1396,13 +1519,15 @@ def verify_command(name, args, results):
 
     if name == "digitsum":
         n = args[0]
-        if v % 9 != abs(n) % 9:
-            _verify_fail("digit sum mod 9 mismatch")
+        exact = sum(int(ch) for ch in str(abs(n)))
+        if v != exact:
+            _verify_fail("digit sum does not equal the sum of the "
+                         "input's digits")
         if len(results) > 1:
             expect_dr = 0 if n == 0 else 1 + (abs(n) - 1) % 9
             if results[1][1] != expect_dr:
                 _verify_fail("digitsum digital root mismatch")
-        return "digit sum ≡ n (mod 9)"
+        return "exact digit sum agrees; digital root agrees"
 
     if name == "tobase":
         n, b = args
@@ -1418,10 +1543,20 @@ def verify_command(name, args, results):
 
     if name == "catalan":
         n = args[0]
-        if v % 97 != (_lucas(2 * n, n, 97)
-                      * pow(n + 1, -1, 97)) % 97:
-            _verify_fail("catalan mod 97 (Lucas) mismatch")
-        return "Catalan mod 97 via Lucas' theorem agrees"
+        # C_n = binom(2n, n) / (n+1); mod p the division is an inverse
+        # only when p does not divide n+1. When 97 | (n+1) (n = 96,
+        # 193, ...), pow(n+1, -1, 97) raises, so the check moves to
+        # the next prime; when all three divide n+1 at once (only
+        # n = 871932 in range) it falls back to an exact recomputation.
+        for p in (97, 89, 101):
+            if (n + 1) % p != 0:
+                if v % p != (_lucas(2 * n, n, p)
+                              * pow(n + 1, -1, p)) % p:
+                    _verify_fail(f"catalan mod {p} (Lucas) mismatch")
+                return f"Catalan mod {p} via Lucas' theorem agrees"
+        if math.comb(2 * n, n) // (n + 1) != v:
+            _verify_fail("catalan exact recomputation mismatch")
+        return "exact recomputation agrees"
 
     if name == "bernoulli":
         n = args[0]
@@ -1443,7 +1578,19 @@ def verify_command(name, args, results):
                 prod *= p
         if den != prod:
             _verify_fail("bernoulli denominator (von Staudt–Clausen) mismatch")
-        return "denominator matches von Staudt–Clausen"
+        # Recursive identity: sum_{j=0}^{n} C(n+1, j) B_j = 0. The
+        # lower Bernoulli numbers come from an independent
+        # recomputation; the candidate B_n enters once, so any
+        # numerator tamper moves the sum by (n+1) times the error.
+        lower = _bernoulli_numbers(n - 1)
+        total = sum(Fraction(math.comb(n + 1, j)) * lower[j]
+                    for j in range(n))
+        total += Fraction(math.comb(n + 1, n)) * f
+        if total != 0:
+            _verify_fail("bernoulli recursive identity mismatch")
+        return ("denominator matches von Staudt–Clausen; numerator "
+                "satisfies the recursive identity "
+                "Σ C(n+1,j)·B_j = 0")
 
     if name == "faulhaber":
         n, p = args
@@ -1487,15 +1634,11 @@ def verify_command(name, args, results):
     if name == "harmonic":
         n = args[0]
         f = v if isinstance(v, Fraction) else Fraction(v)
-        if n < 10:
-            if sum(Fraction(1, k) for k in range(1, n + 1)) != f:
-                _verify_fail("harmonic direct summation mismatch")
-            return "direct summation agrees"
-        approx = (math.log(n) + 0.5772156649015329 + 1 / (2 * n)
-                  - 1 / (12 * n * n))
-        if abs(float(f) - approx) > 1e-6:
-            _verify_fail("harmonic Euler–Maclaurin approximation mismatch")
-        return "Euler–Maclaurin approximation agrees"
+        # Exact direct sum for every n (the cap is 1000, so the
+        # denominators stay small); no approximation is needed.
+        if sum(Fraction(1, k) for k in range(1, n + 1)) != f:
+            _verify_fail("harmonic direct summation mismatch")
+        return "direct summation agrees"
 
     if name == "mobius":
         n = args[0]
@@ -1541,15 +1684,26 @@ def verify_command(name, args, results):
     if name == "pell":
         D = args[0]
         x, y = (r[1] for r in results)
+        if not (isinstance(x, int) and isinstance(y, int)) \
+                or x <= 1 or y <= 0:
+            _verify_fail("pell solution must be positive with x > 1, y > 0")
         if x * x - D * y * y != 1:
             _verify_fail("pell x² − Dy² != 1")
-        return "x² − Dy² = 1"
+        mx, my = _pell_minimal(D)
+        if (x, y) != (mx, my):
+            _verify_fail("pell solution is not the minimal positive solution")
+        return ("x² − Dy² = 1; matches the minimal positive solution "
+                "(first convergent of √D satisfying the equation)")
 
     if name == "tonelli":
         n, p = args
         if v == "no solution":
-            if pow(n, (p - 1) // 2, p) == 1:
-                _verify_fail("tonelli claims no solution but Euler says yes")
+            # Euler's criterion gives 1 for a residue, p-1 for a
+            # non-residue, and 0 when n ≡ 0 (mod p) — and zero HAS a
+            # root (0). So "no solution" requires exactly p-1.
+            if pow(n, (p - 1) // 2, p) != p - 1:
+                _verify_fail("tonelli claims no solution but Euler says "
+                             "a root exists (or n ≡ 0)")
             return "Euler criterion confirms no solution"
         if (v * v) % p != n % p or not (0 <= v <= p // 2):
             _verify_fail("tonelli x² != n (mod p) or not smallest")
@@ -1561,18 +1715,37 @@ def verify_command(name, args, results):
             if math.comb(n, k) % p != v:
                 _verify_fail("lucas direct binomial mismatch")
             return "direct binomial coefficient agrees"
-        if _lucas(n, n - k, p) != v:
-            _verify_fail("lucas symmetry C(n,k) = C(n,n-k) mismatch")
-        return "symmetry C(n,k) = C(n,n-k) agrees"
+        # Large inputs used to be checked by symmetry with the same
+        # Lucas implementation; now the factorial method (p-adic
+        # valuation + Wilson) is used instead — a different algorithm.
+        if _binom_mod_prime(n, k, p) != v:
+            _verify_fail("lucas factorial-method (p-adic) mismatch")
+        return "factorial method (p-adic valuation + Wilson) agrees"
 
     if name == "carmichael":
         n = args[0]
         if v < 1:
             _verify_fail("carmichael lambda must be >= 1")
-        for a in (2, 3, 5, 7, 11):
-            if math.gcd(a, n) == 1 and pow(a, v, n) != 1:
-                _verify_fail(f"carmichael a={a} test failed")
-        return "a^λ ≡ 1 (mod n) for small a coprime to n"
+        if n == 1:
+            if v != 1:
+                _verify_fail("carmichael(1) must be 1")
+            return "lambda(1) = 1 by definition"
+        # Exact recomputation from the (verified) factorization:
+        # lambda(n) is the lcm of the prime-power lambdas. Any
+        # multiple of the true lambda fails here, so minimality is
+        # proven, not just a^lambda == 1 for a few bases.
+        lam = 1
+        for p, e in _group_factors(n):
+            if p == 2 and e >= 3:
+                cur = 1 << (e - 2)
+            else:
+                cur = (p - 1) * p ** (e - 1)
+            lam = lam * cur // math.gcd(lam, cur)
+        if lam != v:
+            _verify_fail("carmichael recomputation from the "
+                         "factorization mismatch")
+        return ("recomputed from the factorization "
+                "(lcm of prime-power lambdas)")
 
     if name == "expr":
         text = args[0]
@@ -1580,13 +1753,32 @@ def verify_command(name, args, results):
             tree = ast.parse(text.replace("^", "**"), mode="eval")
         except SyntaxError:
             return None
+        mods = []
         for m in (97, 89):
             got = _eval_mod(tree, m)
             if got is None:
-                return None
-            if v % m != got:
-                _verify_fail(f"expr mod {m} (modular re-evaluation) mismatch")
-        return "result mod 97/89 via modular re-evaluation agrees"
+                mods = None
+                break
+            mods.append(got)
+        if mods is not None:
+            for m, got in zip((97, 89), mods):
+                if v % m != got:
+                    _verify_fail(f"expr mod {m} (modular re-evaluation) mismatch")
+            return "result mod 97/89 via modular re-evaluation agrees"
+        # The modular check cannot cover this expression (e.g. a huge
+        # exponent): fall back to an exact re-evaluation with the same
+        # evaluator and compare residues, so every expr result still
+        # carries a verified row naming its check.
+        try:
+            exact = eval_node(tree)
+        except ValueError:
+            return ("unverified: expression could not be re-evaluated "
+                    "for checking")
+        for m in (97, 89):
+            if v % m != exact % m:
+                _verify_fail(f"expr mod {m} (exact re-evaluation) mismatch")
+        return ("result mod 97/89 via exact re-evaluation agrees "
+                "(modular check does not cover this expression)")
 
     if name == "frac":
         num, den = args
@@ -1692,12 +1884,21 @@ def _computed(name):
             if not CFG_NO_CACHE:
                 key = _cache_key("result", name, args, CFG_PREC)
                 hit = _cache_get(key)
-                if hit is not None:
-                    results = _results_from_json(hit["results"])
-                    method = verify_command(name, args, results)
-                    if method is not None:
-                        results = results + [("verified", method)]
-                    return results
+                if hit is not None and _results_entry_valid(hit):
+                    # A corrupt entry is discarded and recomputed;
+                    # the conversion is guarded so a cache failure
+                    # can never propagate as a computation failure.
+                    # (A cached result that FAILS verification still
+                    # raises: only the entry's shape is forgiven.)
+                    try:
+                        results = _results_from_json(hit["results"])
+                    except (ValueError, TypeError, KeyError):
+                        results = None
+                    if results is not None:
+                        method = verify_command(name, args, results)
+                        if method is not None:
+                            results = results + [("verified", method)]
+                        return results
             results = fn(*args, **kwargs)
             method = verify_command(name, args, results)
             if method is not None:
@@ -2126,11 +2327,13 @@ def _factor_list(n: int, out: list):
 
 def _verify_groups(n: int, groups):
     """Verify a factorization: product equals n and every factor prime.
+    Primality is checked with Miller-Rabin (13 bases) AND Baillie-PSW,
+    the same standard as the factor command's own verification.
     Raises ValueError on failure; this is the shared check used by
     factor/phi/mobius/carmichael (item 1) and by the cache loader."""
     prod = 1
     for p, e in groups:
-        if not _is_prime(p):
+        if not _is_prime(p) or not _baillie_psw(p):
             raise ValueError(f"factor: internal error: non-prime factor {p}")
         prod *= p ** e
     if prod != n:
@@ -2616,6 +2819,41 @@ def cmd_jacobi(a: int, n: int):
     return [(f"({a}/{n})", _jacobi(a, n))]
 
 
+def _pell_minimal(D: int):
+    """Minimal positive solution (x, y) of x^2 - D*y^2 = 1, found by
+    scanning the convergents of sqrt(D) in order and taking the first
+    that satisfies the equation. This does not use _pell's
+    period-parity index rule: it tests each convergent directly, so
+    it is an independent check of minimality (a larger solution, or
+    a negative one, is not the first convergent that works)."""
+    a0 = math.isqrt(D)
+    if a0 * a0 == D:
+        raise ValueError("pell: D must not be a perfect square")
+    m, d, a = 0, 1, a0
+    period = []
+    while True:
+        m = d * a - m
+        d = (D - m * m) // d
+        a = (a0 + m) // d
+        period.append(a)
+        if a == 2 * a0:
+            break
+    l = len(period)
+    p_prev2, p_prev1 = 0, 1
+    q_prev2, q_prev1 = 1, 0
+    # The minimal solution is the convergent at index l-1 (l even)
+    # or 2l-1 (l odd); scanning past 2l means something is wrong.
+    for k in range(2 * l + 1):
+        t = a0 if k == 0 else period[(k - 1) % l]
+        p = t * p_prev1 + p_prev2
+        q = t * q_prev1 + q_prev2
+        p_prev2, p_prev1 = p_prev1, p
+        q_prev2, q_prev1 = q_prev1, q
+        if p * p - D * q * q == 1:
+            return p, q
+    raise ValueError("pell: no solution found among the convergents")
+
+
 def _pell(D: int):
     """Minimal positive solution (x, y) of x^2 - D*y^2 = 1.
 
@@ -2769,6 +3007,21 @@ def _fact_checked(n: int) -> int:
     return _fact_parallel(n)
 
 
+def _fibpair_entry(entry):
+    """(f, g) from a cached fibpair entry, or None when the entry is
+    missing keys or holds non-integer values. A corrupt fibpair entry
+    is discarded (the pair is recomputed), never a failure."""
+    if not isinstance(entry, dict):
+        return None
+    try:
+        f, g = entry["f"], entry["g"]
+    except (KeyError, TypeError):
+        return None
+    if type(f) is not int or type(g) is not int:
+        return None
+    return (f, g)
+
+
 def _fib_pair_cached(n: int):
     """(F(n), F(n+1)) with pair reuse (incremental computation).
 
@@ -2780,21 +3033,21 @@ def _fib_pair_cached(n: int):
     97/89/101), so a stale or wrong cached pair cannot produce a
     wrong printed answer."""
     if not CFG_NO_CACHE:
-        entry = _cache_get(_cache_key("fibpair", n))
-        if entry is not None:
-            return (int(entry["f"]), int(entry["g"]))
+        pair = _fibpair_entry(_cache_get(_cache_key("fibpair", n)))
+        if pair is not None:
+            return pair
         if n >= 1:
-            entry = _cache_get(_cache_key("fibpair", n - 1))
-            if entry is not None:
-                a, b = int(entry["f"]), int(entry["g"])
+            prev = _fibpair_entry(_cache_get(_cache_key("fibpair", n - 1)))
+            if prev is not None:
+                a, b = prev
                 pair = (b, a + b)
                 _cache_put(_cache_key("fibpair", n),
                            {"version": __version__, "f": pair[0],
                             "g": pair[1]})
                 return pair
-        entry = _cache_get(_cache_key("fibpair", n + 1))
-        if entry is not None:
-            a, b = int(entry["f"]), int(entry["g"])
+        nxt = _fibpair_entry(_cache_get(_cache_key("fibpair", n + 1)))
+        if nxt is not None:
+            a, b = nxt
             pair = (b - a, a)
             _cache_put(_cache_key("fibpair", n),
                        {"version": __version__, "f": pair[0], "g": pair[1]})

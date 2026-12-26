@@ -177,7 +177,7 @@ Every result carries a `verified:` row naming the independent check that was run
 | `fact` | digit count via lgamma; trailing zeros via Legendre's formula | product-tree recomputation |
 | `comb` | C(n,k) mod 97 via Lucas' theorem | factorial-ratio recomputation (n ≤ 10000) |
 | `perm` | P(n,k) mod 1009 via direct product | — |
-| `gcd` | divides both inputs; cofactors coprime | — |
+| `gcd` | divides both inputs; cofactors coprime; non-negative | — |
 | `lcm` | divisible by both; equals a·b/gcd | — |
 | `modpow` | independent binary exponentiation | — |
 | `isprime` | Baillie-PSW cross-check (strong Miller-Rabin base 2 + strong Lucas) | — |
@@ -190,23 +190,23 @@ Every result carries a `verified:` row naming the independent check that was run
 | `modinv` | a·inv ≡ 1 (mod m) | — |
 | `egcd` | Ax + By = gcd | — |
 | `digits` | logarithmic estimate + consistency with bit-length bounds; exact recount when the value is small enough | — |
-| `digitsum` | digit sum ≡ n (mod 9) | — |
+| `digitsum` | exact digit sum agrees; digital root agrees | — |
 | `tobase` / `frombase` | round-trip through the other direction | — |
-| `catalan` | Catalan mod 97 via Lucas' theorem | — |
-| `bernoulli` | denominator matches von Staudt–Clausen | — |
+| `catalan` | Catalan mod 97/89/101 via Lucas' theorem (skips a modulus dividing n+1); exact recomputation when all three divide n+1 | — |
+| `bernoulli` | denominator matches von Staudt–Clausen; numerator satisfies the recursive identity Σ C(n+1,j)·B_j = 0 | — |
 | `faulhaber` | direct summation (n ≤ 1000) | — |
 | `stirling2` / `stirling1` | mod 97 via the recurrence (table ≤ 500,000 cells) | — |
 | `partition` | p(n) mod 97 via the pentagonal recurrence (n ≤ 2000) | — |
 | `bell` | Bell(n) mod 97 via the Bell triangle (n ≤ 500) | — |
-| `harmonic` | direct summation (n < 10) or Euler–Maclaurin approximation | — |
+| `harmonic` | direct summation (exact, n ≤ 1000) | — |
 | `mobius` | re-derived from the verified factorization | — |
 | `primorial` | product mod 97 via an independent sieve (n ≤ 100000) | — |
 | `legendre` / `jacobi` | agrees with the Jacobi / Legendre symbol (independent algorithm) | — |
-| `pell` | x² − Dy² = 1 | — |
-| `tonelli` | x² ≡ n (mod p), smallest root; Euler criterion for "no solution" | — |
-| `lucas` | direct binomial (n < 10000) or symmetry C(n,k) = C(n,n−k) | — |
-| `carmichael` | a^λ ≡ 1 (mod n) for small a coprime to n | — |
-| `expr` | result mod 97/89 via modular re-evaluation (+, −, *, ** only) | — |
+| `pell` | x² − Dy² = 1; matches the minimal positive solution (first convergent of √D satisfying the equation) | — |
+| `tonelli` | x² ≡ n (mod p), smallest root; Euler criterion for "no solution" (residue must be exactly p−1, since n ≡ 0 also gives a non-1 residue but has a root) | — |
+| `lucas` | direct binomial (n < 10000) or factorial method (p-adic valuation + Wilson) | — |
+| `carmichael` | recomputed from the factorization (lcm of prime-power lambdas) — proves minimality | — |
+| `expr` | result mod 97/89 via modular re-evaluation (+, −, *, **, //, %, function calls); exact re-evaluation when the modular check cannot apply (the row names which ran) | — |
 | `frac` | value × den = num; numerator and denominator coprime | — |
 | `radd` / `rsub` / `rmul` / `rdiv` | inverse-operation check | — |
 | `dsqrt` | d² agrees with n to prec digits | — |
@@ -214,7 +214,7 @@ Every result carries a `verified:` row naming the independent check that was run
 | `e` | Decimal.exp(1) agrees | — |
 | `dexp` / `dln` | ln(exp(x)) = x / exp(ln(x)) = x | — |
 
-When no check applies (e.g. a check would need the full value materialized, or the table is too large), the row says `skipped: ...` and names the reason. The shared factorization used by `factor`/`phi`/`mobius`/`carmichael` is itself verified at the source (product equals N, every factor prime) before it is used or cached.
+When no check applies (e.g. a check would need the full value materialized, or the table is too large), the row says `skipped: ...` and names the reason. The shared factorization used by `factor`/`phi`/`mobius`/`carmichael` is itself verified at the source (product equals N, every factor prime — checked with Miller-Rabin (13 bases) + Baillie-PSW, the same standard as `factor` itself) before it is used or cached.
 ### Guarantee scope — what is proven, what is probable
 
 - **Primality**: Miller-Rabin with 13 bases (2–41) is deterministic below 3,317,044,064,679,887,385,961,981 (≈3.3×10²⁴). Above that it is a strong probable-prime test, cross-checked by Baillie-PSW (no known counterexamples, but not a proof). Factors of `factor` results are proven prime only below the bound; above it they are probable primes that passed both tests. No primality proof (e.g. an ECPP certificate) is implemented.
@@ -271,7 +271,7 @@ Parts of a result that are not needed are never computed.
 
 Repeated work is reused, never recomputed.
 
-- **Disk cache** (default `~/.cache/bigcalc`, or `BIGCALC_CACHE_DIR`): results are cached keyed by command + arguments + precision + script version. Re-running the same command returns the cached result. `--no-cache` disables it; `--clear-cache` deletes all cached results. Entries from an older script version never match. Only results that passed verification are stored, and a cached result is re-verified before use. Results over ~1,000,000 digits are not cached: serializing and re-parsing them costs more than recomputing.
+- **Disk cache** (default `~/.cache/bigcalc`, or `BIGCALC_CACHE_DIR`): results are cached keyed by command + arguments + precision + script version. Re-running the same command returns the cached result. `--no-cache` disables it; `--clear-cache` deletes all cached results. Entries from an older script version never match. Only results that passed verification are stored, and a cached result is re-verified before use. A corrupt cache entry (missing keys, wrong types, unparseable values — in the result cache, the factor-group cache, or the Fibonacci-pair cache) is discarded and the result recomputed; a cache failure never fails the computation. Results over ~1,000,000 digits are not cached: serializing and re-parsing them costs more than recomputing.
 - **Shared factorization**: `factor(360)` caches the factorization, so a later `phi(360)`, `mobius(360)`, or `carmichael(360)` reuses it instead of factoring again.
 - **Fibonacci pairs**: `fib(n)` caches the (F(n), F(n+1)) pair, so `fib(n+1)` reuses the previous result.
 
@@ -293,4 +293,4 @@ There is no mathematical limit on digit count (Python arbitrary precision). The 
 
 ## Tests
 
-`tests/verify_bigcalc.py` (97 checks), `tests/verify_new_features.py` (85 checks), and `tests/verify_tamper.py` (127 checks) run the documented examples, the newer features, and systematic intentional-corruption tests against the script — 309 checks in total. `verify_tamper.py` corrupts one result field per command and asserts the verifier catches it; cases the verifier legitimately cannot catch (e.g. a tamper that preserves every checked residue) are recorded in its output as known gaps with the reason, never forced to pass. Run them from the skill directory as `python3 tests/verify_bigcalc.py scripts/bigcalc.py`.
+`tests/verify_bigcalc.py` (97 checks), `tests/verify_new_features.py` (85 checks), and `tests/verify_tamper.py` (138 checks) run the documented examples, the newer features, and systematic intentional-corruption tests against the script — 320 checks in total. `verify_tamper.py` corrupts one result field per command and asserts the verifier catches it; of its 138 checks, 111 actually catch a tamper, 17 confirm known gaps, 6 confirm design skips, and 4 confirm fixed regressions (a computation that used to crash now succeeds, or a corrupt cache is discarded and recomputed). Cases the verifier legitimately cannot catch (e.g. a tamper that preserves every checked residue) are recorded in its output as known gaps with the reason, never forced to pass. Run them from the skill directory as `python3 tests/verify_bigcalc.py scripts/bigcalc.py`.

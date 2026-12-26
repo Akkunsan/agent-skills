@@ -21,6 +21,8 @@ whole suite runs in well under a minute.
 """
 import contextlib
 import importlib.util
+import json
+import math
 import os
 import sys
 import tempfile
@@ -41,8 +43,11 @@ os.environ["BIGCALC_CACHE_DIR"] = TMPDIR
 
 SCRIPT = sys.argv[1]
 PASS = FAIL = 0
+CAUGHT = 0
+SKIPPED = 0
 FAILURES = []
 GAPS = []
+REGRESSION = []
 
 
 def load(path):
@@ -84,16 +89,35 @@ def mut(results, row, fn):
 
 
 def check_caught(name, vname, args, results):
-    global PASS, FAIL
+    global PASS, FAIL, CAUGHT
     try:
         m.verify_command(vname, args, results)
     except ValueError as e:
         PASS += 1
+        CAUGHT += 1
         print(f"pass {name} (caught: {e})")
         return
     FAIL += 1
     FAILURES.append(f"{name}: NOT caught")
     print(f"FAIL {name}: tamper was NOT caught")
+
+
+def check_ok(name, fn):
+    """A regression check: fn() must run without raising (the fixed
+    behavior holds: a computation that used to crash now succeeds,
+    or a corrupt cache is discarded and the result recomputed).
+    Counts separately from tamper catches."""
+    global PASS, FAIL
+    try:
+        fn()
+    except Exception as e:
+        FAIL += 1
+        FAILURES.append(f"{name}: raised {type(e).__name__}: {e}")
+        print(f"FAIL {name}: raised {type(e).__name__}: {e}")
+        return
+    PASS += 1
+    REGRESSION.append(name)
+    print(f"pass {name}")
 
 
 def check_gap(name, vname, args, results, reason):
@@ -111,7 +135,7 @@ def check_gap(name, vname, args, results, reason):
 
 
 def check_skip(name, vname, args, results, expect="skipped:"):
-    global PASS, FAIL
+    global PASS, FAIL, SKIPPED
     try:
         r = m.verify_command(vname, args, results)
     except ValueError as e:
@@ -121,6 +145,7 @@ def check_skip(name, vname, args, results, expect="skipped:"):
         return
     if r is not None and expect in r:
         PASS += 1
+        SKIPPED += 1
         print(f"pass {name} (skipped as designed: {r})")
     else:
         FAIL += 1
@@ -181,6 +206,8 @@ r = raw("gcd", 12, 18)
 check_caught("gcd 6->7", "gcd", (12, 18), mut(r, 0, lambda v: 7))
 check_caught("gcd 6->3 (cofactors not coprime)", "gcd", (12, 18),
              mut(r, 0, lambda v: 3))
+check_caught("gcd 6->-6 (negative)", "gcd", (12, 18),
+             mut(r, 0, lambda v: -6))
 
 # lcm: divisible by both, equals a*b/gcd (exact)
 r = raw("lcm", 12, 18)
@@ -295,10 +322,12 @@ r = raw("digits", "7-2")
 check_caught("digits recount path 1->2", "digits", ("7-2",),
              mut(r, 0, lambda v: "2"))
 
-# digitsum: digit sum mod 9 + digital root
+# digitsum: exact digit sum + digital root
 r = raw("digitsum", 12345)
 check_caught("digitsum +1", "digitsum", (12345,),
              mut(r, 0, lambda v: v + 1))
+check_caught("digitsum 15->6 (mod-9-preserving)", "digitsum", (12345,),
+             mut(r, 0, lambda v: 6))
 check_caught("digitsum digital-root row tampered", "digitsum", (12345,),
              mut(r, 1, lambda v: v + 1))
 
@@ -316,15 +345,25 @@ check_caught("catalan +1", "catalan", (10,), mut(r, 0, lambda v: v + 1))
 check_gap("catalan +97", "catalan", (10,), mut(r, 0, lambda v: v + 97),
           "mod-97 spot check; a +97 tamper preserves the residue and "
           "there is no --verify recomputation for catalan")
+# catalan(96): n+1 = 97, so the mod-97 check used to crash the normal
+# computation ("base is not invertible"); the verifier now falls back
+# to mod 89 (then 101, then an exact recomputation).
+def _catalan96_ok():
+    results = raw("catalan", 96)
+    if results[0][1] != math.comb(192, 96) // 97:
+        raise AssertionError("catalan(96) wrong value")
+check_ok("catalan(96) computes (no modulus crash)", _catalan96_ok)
+r = raw("catalan", 96)
+check_caught("catalan(96) +1", "catalan", (96,),
+             mut(r, 0, lambda v: v + 1))
 
-# bernoulli: denominator via von Staudt-Clausen only
+# bernoulli: denominator via von Staudt-Clausen + numerator via the
+# recursive identity sum C(n+1,j) B_j = 0
 r = raw("bernoulli", 12)
 check_caught("bernoulli denominator tampered", "bernoulli", (12,),
              mut(r, 0, lambda v: "-691/2731"))
-check_gap("bernoulli numerator tampered", "bernoulli", (12,),
-          mut(r, 0, lambda v: "2039/2730"),
-          "the verifier checks only the denominator (von Staudt-"
-          "Clausen); the numerator has no independent check")
+check_caught("bernoulli numerator tampered", "bernoulli", (12,),
+             mut(r, 0, lambda v: "2039/2730"))
 r = raw("bernoulli", 3)
 check_caught("bernoulli odd B_3 must be 0", "bernoulli", (3,),
              mut(r, 0, lambda v: 1))
@@ -380,7 +419,7 @@ r = raw("bell", 501)
 check_skip("bell n>500 skipped", "bell", (501,),
            mut(r, 0, lambda v: v + 1))
 
-# harmonic: direct sum (n < 10) / Euler-Maclaurin approximation (n >= 10)
+# harmonic: exact direct summation for every n (cap 1000)
 r = raw("harmonic", 5)
 check_caught("harmonic direct sum tampered", "harmonic", (5,),
              mut(r, 0, lambda v: "137/61"))
@@ -389,11 +428,9 @@ check_caught("harmonic approximation tampered", "harmonic", (10,),
              mut(r, 0, lambda v: "7382/2520"))
 r = raw("harmonic", 100)
 _h100 = Fraction(r[0][1])
-check_gap("harmonic(100) numerator +1", "harmonic", (100,),
-          mut(r, 0, lambda v: Fraction(_h100.numerator + 1,
-                                       _h100.denominator)),
-          "the n >= 10 check is an approximation with 1e-6 tolerance; a "
-          "tamper that moves the value by far less is not caught")
+check_caught("harmonic(100) numerator +1", "harmonic", (100,),
+             mut(r, 0, lambda v: Fraction(_h100.numerator + 1,
+                                          _h100.denominator)))
 
 # mobius: re-derived from the verified factorization (exact)
 r = raw("mobius", 30)
@@ -426,12 +463,21 @@ r = raw("jacobi", 2, 3000000000003)
 check_skip("jacobi n>=10^12 skipped", "jacobi", (2, 3000000000003),
            mut(r, 0, lambda v: v + 1))
 
-# pell: x^2 - D*y^2 == 1 (exact)
+# pell: x^2 - D*y^2 == 1 AND the minimal positive solution
 r = raw("pell", 61)
 check_caught("pell x+1", "pell", (61,), mut(r, 0, lambda v: v + 1))
 check_caught("pell y+1", "pell", (61,), mut(r, 1, lambda v: v + 1))
+_x1, _y1 = 1766319049, 226153980
+_x2 = _x1 * _x1 + 61 * _y1 * _y1  # the next (squared) solution: still 1
+_y2 = 2 * _x1 * _y1
+check_caught("pell next (squared) solution", "pell", (61,),
+             [("x", _x2), ("y", _y2)])
+check_caught("pell negative solution", "pell", (61,),
+             [("x", -_x1), ("y", -_y1)])
 
 # tonelli: x^2 == n (mod p), smallest root / Euler criterion
+# ("no solution" requires the residue to be exactly p-1, since 0
+# also gives a non-1 residue but HAS a root)
 r = raw("tonelli", 2, 7)
 check_caught("tonelli 3->2 (wrong root)", "tonelli", (2, 7),
              mut(r, 0, lambda v: 2))
@@ -442,34 +488,33 @@ check_caught("tonelli root->no solution", "tonelli", (2, 7),
 r = raw("tonelli", 3, 7)
 check_caught("tonelli no-solution->root", "tonelli", (3, 7),
              mut(r, 0, lambda v: 3))
+r = raw("tonelli", 0, 7)
+check_caught("tonelli(0,7) 0->no solution", "tonelli", (0, 7),
+             mut(r, 0, lambda v: "no solution"))
 
-# lucas: direct binomial (n < 10000) / symmetry (n >= 10000)
+# lucas: direct binomial (n < 10000) / factorial method (n >= 10000)
 r = raw("lucas", 1000, 500, 7)
 check_caught("lucas +1 (direct)", "lucas", (1000, 500, 7),
              mut(r, 0, lambda v: v + 1))
 r = raw("lucas", 20000, 5000, 7)
-check_caught("lucas +1 (symmetry)", "lucas", (20000, 5000, 7),
+check_caught("lucas +1 (factorial method)", "lucas", (20000, 5000, 7),
              mut(r, 0, lambda v: v + 1))
 r = raw("lucas", 20000, 10000, 7)
-# k == n-k: the symmetry branch recomputes _lucas(n, k, p) itself, so
-# the tamper still mismatches (same-algorithm recomputation, not an
-# independent check, but it catches tampers).
-check_caught("lucas +1 (k==n-k symmetry)", "lucas", (20000, 10000, 7),
-             mut(r, 0, lambda v: v + 1))
+check_caught("lucas +1 (k==n-k, factorial method)", "lucas",
+             (20000, 10000, 7), mut(r, 0, lambda v: v + 1))
 
-# carmichael: a^lambda == 1 for small coprime a (one-directional)
+# carmichael: exact recomputation from the factorization (proves
+# minimality); a multiple of the true lambda no longer passes
 r = raw("carmichael", 561)
 check_caught("carmichael +1", "carmichael", (561,),
              mut(r, 0, lambda v: v + 1))
 check_caught("carmichael ->0", "carmichael", (561,),
              mut(r, 0, lambda v: 0))
-check_gap("carmichael ->160 (multiple of lambda)", "carmichael", (561,),
-          mut(r, 0, lambda v: 160),
-          "a^lambda == 1 is necessary, not sufficient: any multiple of "
-          "the true lambda also satisfies it, so the check cannot "
-          "prove minimality")
+check_caught("carmichael ->160 (multiple of lambda)", "carmichael", (561,),
+             mut(r, 0, lambda v: 160))
 
-# expr: mod 97/89 re-evaluation (+, -, *, ** only)
+# expr: mod 97/89 re-evaluation (+, -, *, **, //, %, calls); exact
+# re-evaluation fallback when the modular check cannot apply
 r = raw("expr", "2^10+3")
 check_caught("expr +1", "expr", ("2^10+3",), mut(r, 0, lambda v: v + 1))
 check_gap("expr +8633 (97*89)", "expr", ("2^10+3",),
@@ -477,15 +522,14 @@ check_gap("expr +8633 (97*89)", "expr", ("2^10+3",),
           "mod-preserving tamper; no --verify recomputation exists "
           "for expr")
 r = raw("expr", "100//3")
-check_gap("expr 100//3 (no check)", "expr", ("100//3",),
-          mut(r, 0, lambda v: v + 1),
-          "_eval_mod supports only +, -, *, **, so // has no "
-          "verification at all")
+check_caught("expr 100//3 +1", "expr", ("100//3",),
+             mut(r, 0, lambda v: v + 1))
 r = raw("expr", "fib(10)+1")
-check_gap("expr fib(10)+1 (no check)", "expr", ("fib(10)+1",),
-          mut(r, 0, lambda v: v + 1),
-          "_eval_mod supports only +, -, *, **, so function calls "
-          "have no verification at all")
+check_caught("expr fib(10)+1 +1", "expr", ("fib(10)+1",),
+             mut(r, 0, lambda v: v + 1))
+r = raw("expr", "(2^(10^7))//3")
+check_caught("expr (2^(10^7))//3 +1 (exact fallback)", "expr",
+             ("(2^(10^7))//3",), mut(r, 0, lambda v: v + 1))
 
 # frac / rationals: value x den == num, reduced; digits row too
 r = raw("frac", 12, 18)
@@ -519,7 +563,38 @@ for _cmd, _arg, _last in (("dsqrt", "2", "1e-49"), ("pi", None, "1e-49"),
     check_caught(f"{_cmd} digits row tampered", _cmd, _args,
                  mut(r, 1, lambda v: v + 1))
 
+# corrupt cache: a cache entry missing "results", with a wrong JSON
+# type, or with an unparseable value must be discarded and the result
+# recomputed — never a KeyError / ValueError from the computation.
+def _cache_corrupt_case(name, cmd, args, entry, expect):
+    def fn():
+        key = m._cache_key("result", cmd, args, m.CFG_PREC)
+        with open(os.path.join(TMPDIR, key + ".json"), "w") as f:
+            json.dump(entry, f)
+        results = list(getattr(m, f"cmd_{cmd}")(*args))
+        if results and results[-1][0] == "verified":
+            results = results[:-1]
+        if results[0][1] != expect:
+            raise AssertionError(
+                f"wrong value after corrupt cache: {results[0][1]!r}")
+    check_ok(name, fn)
+
+
+_ver = m.__version__
+_cache_corrupt_case("cache missing 'results' recomputes", "pow", (2, 100),
+                    {"version": _ver}, 2 ** 100)
+_cache_corrupt_case("cache results wrong JSON type recomputes", "fact",
+                    (100,), {"version": _ver, "results": "not-a-list"},
+                    math.factorial(100))
+_cache_corrupt_case("cache results invalid value recomputes", "comb",
+                    (100, 50),
+                    {"version": _ver,
+                     "results": [["C(100, 50)", "int", "not-a-number"]]},
+                    math.comb(100, 50))
+
 print(f"\n==== {PASS} passed, {FAIL} failed ====")
+print(f"BREAKDOWN: {CAUGHT} tamper catches, {len(GAPS)} known gaps, "
+      f"{SKIPPED} design skips, {len(REGRESSION)} regression checks")
 if GAPS:
     print(f"KNOWN GAPS ({len(GAPS)}):")
     for g in GAPS:
