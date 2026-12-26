@@ -84,7 +84,7 @@ import time
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 
-__version__ = "1.2.4"
+__version__ = "1.2.5"
 
 # --- configuration (flags override env vars override these defaults) ---
 DEFAULT_TIMEOUT = 300.0      # seconds of wall clock per run
@@ -1229,6 +1229,96 @@ def _check_digits_row(results, expect, what):
         _verify_fail(f"{what} digits row mismatch")
 
 
+def _perm_exact(n: int, k: int) -> int:
+    """P(n, k) by the direct falling-factorial product — a different
+    code path from math.perm, used for the --verify recomputation."""
+    acc = 1
+    for i in range(k):
+        acc *= n - i
+    return acc
+
+
+def _catalan_iter(n: int) -> int:
+    """Catalan number by the multiplicative recurrence
+    C_{k+1} = C_k * 2(2k+1)/(k+2) — independent of the closed form
+    binom(2n, n)/(n+1)."""
+    c = 1
+    for i in range(n):
+        c = c * 2 * (2 * i + 1) // (i + 2)
+    return c
+
+
+def _stirling2_dp(n: int, k: int) -> int:
+    """S(n, k) by the exact recurrence S(n,k) = k*S(n-1,k) +
+    S(n-1,k-1) — independent of the explicit inclusion-exclusion
+    formula used by the computation."""
+    if k > n:
+        return 0
+    prev = [0] * (k + 1)
+    prev[0] = 1
+    for _m in range(1, n + 1):
+        cur = [0] * (k + 1)
+        for j in range(1, min(_m, k) + 1):
+            cur[j] = j * prev[j] + prev[j - 1]
+        prev = cur
+    return prev[k]
+
+
+def _stirling1_poly(n: int, k: int) -> int:
+    """s(n, k) as a coefficient of the falling factorial
+    x(x-1)...(x-n+1), multiplied out — independent of the recurrence
+    DP used by the computation."""
+    if k > n:
+        return 0
+    poly = [1]
+    for m in range(n):
+        new = [0] * (len(poly) + 1)
+        for j, c in enumerate(poly):
+            new[j] -= m * c
+            new[j + 1] += c
+        poly = new
+    return poly[k]
+
+
+def _partition_dp(n: int) -> int:
+    """p(n) by the coin-change DP (partitions by part size) —
+    independent of Euler's pentagonal recurrence."""
+    dp = [0] * (n + 1)
+    dp[0] = 1
+    for part in range(1, n + 1):
+        for s in range(part, n + 1):
+            dp[s] += dp[s - part]
+    return dp[n]
+
+
+def _primorial_trial(n: int) -> int:
+    """Product of the primes <= n, found by trial division —
+    independent of the sieve used by the computation."""
+    acc = 1
+    for m in range(2, n + 1):
+        is_p = True
+        for d in range(2, math.isqrt(m) + 1):
+            if m % d == 0:
+                is_p = False
+                break
+        if is_p:
+            acc *= m
+    return acc
+
+
+def _sqrt_newton(n: Decimal, prec: int) -> Decimal:
+    """sqrt(n) by Newton iteration, independent of Decimal.sqrt.
+    Starts from an order-of-magnitude guess; each iteration roughly
+    doubles the correct digits, so 8 iterations reach prec+10."""
+    if n == 0:
+        return Decimal(0)
+    with _decimal_ctx(prec):
+        x = Decimal(10) ** ((n.adjusted() + 1) // 2)
+        for _ in range(8):
+            x = (x + n / x) / 2
+        return +x
+
+
 def verify_command(name, args, results):
     """Independent check for one command. Returns a short method string
     for the `verified:` line, or None when no check applies. Raises
@@ -1244,7 +1334,7 @@ def verify_command(name, args, results):
     if name == "pow":
         base, exp = args
         if abs(base) > 1 and exp > 0:
-            for p in (97, 89):
+            for p in (97, 89, 101):
                 if v % p != pow(base, exp, p):
                     _verify_fail(f"pow mod {p} mismatch")
             est = int(exp * math.log10(abs(base))) + 1
@@ -1253,9 +1343,9 @@ def verify_command(name, args, results):
         if CFG_VERIFY_EXTRA and abs(base) > 1 and exp > 0:
             if _binpow(base, exp) != v:
                 _verify_fail("pow binary-exponentiation recomputation mismatch")
-            return ("digit estimate + mod 97/89 spot check; "
+            return ("digit estimate + mod 97/89/101 spot check; "
                     "independent binary exponentiation agrees")
-        return "digit-count estimate + mod 97/89 spot check"
+        return "digit-count estimate + mod 97/89/101 spot check"
 
     if name == "fact":
         n = args[0]
@@ -1269,35 +1359,58 @@ def verify_command(name, args, results):
             tz += d
         if len(s) - len(s.rstrip("0")) != tz:
             _verify_fail("fact trailing-zero (Legendre) mismatch")
+        # n! mod p: for n >= p the product contains p, so the residue
+        # is 0; below p it is the short product 1..n mod p. A tamper
+        # like +10^24 preserves the digit count and the trailing
+        # zeros but changes both residues (10^24 is coprime to 97
+        # and 89), so this catches it.
+        for p in (97, 89):
+            acc = 1
+            for i in range(1, min(n, p - 1) + 1):
+                acc = acc * i % p
+            if v % p != (0 if n >= p else acc):
+                _verify_fail(f"fact mod {p} mismatch")
         if CFG_VERIFY_EXTRA:
             if _product_tree(list(range(1, n + 1))) != v:
                 _verify_fail("fact product-tree recomputation mismatch")
             return ("digit count via lgamma; trailing zeros via Legendre; "
-                    "product-tree recomputation agrees")
-        return "digit count via lgamma; trailing zeros via Legendre's formula"
+                    "n! mod 97/89 agrees; product-tree recomputation agrees")
+        return ("digit count via lgamma; trailing zeros via Legendre's "
+                "formula; n! mod 97/89 agrees")
 
     if name == "comb":
         n, k = args
         if v % 97 != _lucas(n, k, 97):
             _verify_fail("comb mod 97 (Lucas) mismatch")
+        if v % 89 != _lucas(n, k, 89):
+            _verify_fail("comb mod 89 (Lucas) mismatch")
         if CFG_VERIFY_EXTRA and n <= 10000:
             if math.factorial(n) // (math.factorial(k)
                                      * math.factorial(n - k)) != v:
                 _verify_fail("comb factorial-ratio recomputation mismatch")
-            return ("C(n,k) mod 97 via Lucas; factorial-ratio "
+            return ("C(n,k) mod 97/89 via Lucas; factorial-ratio "
                     "recomputation agrees")
-        return "C(n,k) mod 97 via Lucas' theorem agrees"
+        return "C(n,k) mod 97/89 via Lucas' theorem agrees"
 
     if name == "perm":
         n, k = args
         if k > 100000:
             return "skipped: k too large for the mod-1009 product check"
         acc = 1
+        acc101 = 1
         for i in range(k):
             acc = (acc * ((n - i) % 1009)) % 1009
+            acc101 = (acc101 * ((n - i) % 101)) % 101
         if v % 1009 != acc:
             _verify_fail("perm mod 1009 (direct product) mismatch")
-        return "P(n,k) mod 1009 via direct product agrees"
+        if v % 101 != acc101:
+            _verify_fail("perm mod 101 (direct product) mismatch")
+        if CFG_VERIFY_EXTRA and k <= 1000:
+            if _perm_exact(n, k) != v:
+                _verify_fail("perm falling-product recomputation mismatch")
+            return ("P(n,k) mod 1009/101 via direct product agrees; "
+                    "falling-product recomputation agrees")
+        return "P(n,k) mod 1009/101 via direct product agrees"
 
     if name == "gcd":
         a, b = args
@@ -1456,7 +1569,7 @@ def verify_command(name, args, results):
 
     if name == "fib":
         n = args[0]
-        for p in (97, 89, 101):
+        for p in (97, 89, 101, 103):
             if v % p != _fib_matrix_mod(n, p):
                 _verify_fail(f"fib mod {p} (matrix exponentiation) mismatch")
         # Cassini's identity: F(n+1)*F(n-1) - F(n)^2 = (-1)^n, with
@@ -1476,9 +1589,9 @@ def verify_command(name, args, results):
         if CFG_VERIFY_EXTRA:
             if _fib_matrix(n) != v:
                 _verify_fail("fib matrix-exponentiation mismatch")
-            return ("F(n) mod 97/89/101 via matrix exponentiation; "
+            return ("F(n) mod 97/89/101/103 via matrix exponentiation; "
                     "matrix-exponentiation recomputation agrees" + cassini)
-        return ("F(n) mod 97/89/101 via matrix exponentiation agrees"
+        return ("F(n) mod 97/89/101/103 via matrix exponentiation agrees"
                 + cassini)
 
     if name == "modinv":
@@ -1544,16 +1657,26 @@ def verify_command(name, args, results):
     if name == "catalan":
         n = args[0]
         # C_n = binom(2n, n) / (n+1); mod p the division is an inverse
-        # only when p does not divide n+1. When 97 | (n+1) (n = 96,
-        # 193, ...), pow(n+1, -1, 97) raises, so the check moves to
-        # the next prime; when all three divide n+1 at once (only
-        # n = 871932 in range) it falls back to an exact recomputation.
+        # only when p does not divide n+1. Check every prime in
+        # (97, 89, 101) that applies: a +97 tamper preserves one
+        # residue but not the others. When all three divide n+1 at
+        # once (only n = 871932 in range) fall back to an exact
+        # recomputation.
+        checked = []
         for p in (97, 89, 101):
             if (n + 1) % p != 0:
                 if v % p != (_lucas(2 * n, n, p)
                               * pow(n + 1, -1, p)) % p:
                     _verify_fail(f"catalan mod {p} (Lucas) mismatch")
-                return f"Catalan mod {p} via Lucas' theorem agrees"
+                checked.append(str(p))
+        if checked:
+            if CFG_VERIFY_EXTRA and n <= 10000:
+                if _catalan_iter(n) != v:
+                    _verify_fail("catalan recurrence recomputation mismatch")
+                return (f"Catalan mod {'/'.join(checked)} via Lucas' "
+                        "theorem agrees; recurrence recomputation agrees")
+            return (f"Catalan mod {'/'.join(checked)} via Lucas' "
+                    "theorem agrees")
         if math.comb(2 * n, n) // (n + 1) != v:
             _verify_fail("catalan exact recomputation mismatch")
         return "exact recomputation agrees"
@@ -1604,16 +1727,30 @@ def verify_command(name, args, results):
     if name == "stirling2":
         n, k = args
         if n * k > 500_000:
-            return "skipped: table too large for the mod-97 recurrence check"
+            return "skipped: table too large for the mod-97/89 recurrence check"
         if v % 97 != _dp_mod_stirling2(n, k, 97):
             _verify_fail("stirling2 mod 97 (recurrence) mismatch")
-        return "S(n,k) mod 97 via the recurrence agrees"
+        if v % 89 != _dp_mod_stirling2(n, k, 89):
+            _verify_fail("stirling2 mod 89 (recurrence) mismatch")
+        if CFG_VERIFY_EXTRA and n <= 200 and k <= 100:
+            if _stirling2_dp(n, k) != v:
+                _verify_fail("stirling2 recurrence-DP recomputation mismatch")
+            return ("S(n,k) mod 97/89 via the recurrence agrees; "
+                    "exact recurrence-DP recomputation agrees")
+        return "S(n,k) mod 97/89 via the recurrence agrees"
 
     if name == "stirling1":
         n, k = args
         if v % 97 != _dp_mod_stirling1(n, k, 97):
             _verify_fail("stirling1 mod 97 (recurrence) mismatch")
-        return "s(n,k) mod 97 via the recurrence agrees"
+        if v % 89 != _dp_mod_stirling1(n, k, 89):
+            _verify_fail("stirling1 mod 89 (recurrence) mismatch")
+        if CFG_VERIFY_EXTRA and n <= 200:
+            if _stirling1_poly(n, k) != v:
+                _verify_fail("stirling1 polynomial recomputation mismatch")
+            return ("s(n,k) mod 97/89 via the recurrence agrees; "
+                    "falling-factorial polynomial recomputation agrees")
+        return "s(n,k) mod 97/89 via the recurrence agrees"
 
     if name == "partition":
         n = args[0]
@@ -1621,7 +1758,14 @@ def verify_command(name, args, results):
             return "skipped: n too large for the mod-97 recurrence check"
         if v % 97 != _dp_mod_partition(n, 97):
             _verify_fail("partition mod 97 (recurrence) mismatch")
-        return "p(n) mod 97 via the pentagonal recurrence agrees"
+        if v % 89 != _dp_mod_partition(n, 89):
+            _verify_fail("partition mod 89 (recurrence) mismatch")
+        if CFG_VERIFY_EXTRA and n <= 1000:
+            if _partition_dp(n) != v:
+                _verify_fail("partition coin-change DP recomputation mismatch")
+            return ("p(n) mod 97/89 via the pentagonal recurrence agrees; "
+                    "coin-change DP recomputation agrees")
+        return "p(n) mod 97/89 via the pentagonal recurrence agrees"
 
     if name == "bell":
         n = args[0]
@@ -1629,7 +1773,14 @@ def verify_command(name, args, results):
             return "skipped: n too large for the mod-97 triangle check"
         if v % 97 != _dp_mod_bell(n, 97):
             _verify_fail("bell mod 97 (Bell triangle) mismatch")
-        return "Bell(n) mod 97 via the Bell triangle agrees"
+        if v % 89 != _dp_mod_bell(n, 89):
+            _verify_fail("bell mod 89 (Bell triangle) mismatch")
+        if CFG_VERIFY_EXTRA and n <= 100:
+            if sum(_stirling2(n, k) for k in range(n + 1)) != v:
+                _verify_fail("bell Stirling-sum recomputation mismatch")
+            return ("Bell(n) mod 97/89 via the Bell triangle agrees; "
+                    "sum of Stirling numbers agrees")
+        return "Bell(n) mod 97/89 via the Bell triangle agrees"
 
     if name == "harmonic":
         n = args[0]
@@ -1654,11 +1805,20 @@ def verify_command(name, args, results):
         if n > 100000:
             return "skipped: n too large for the independent-sieve check"
         acc = 1
+        acc89 = 1
         for p in _simple_sieve(n):
             acc = (acc * p) % 97
+            acc89 = (acc89 * p) % 89
         if v % 97 != acc:
             _verify_fail("primorial mod 97 (independent sieve) mismatch")
-        return "product mod 97 via an independent sieve agrees"
+        if v % 89 != acc89:
+            _verify_fail("primorial mod 89 (independent sieve) mismatch")
+        if CFG_VERIFY_EXTRA and n <= 10000:
+            if _primorial_trial(n) != v:
+                _verify_fail("primorial trial-division recomputation mismatch")
+            return ("product mod 97/89 via an independent sieve agrees; "
+                    "trial-division recomputation agrees")
+        return "product mod 97/89 via an independent sieve agrees"
 
     if name == "legendre":
         a, p = args
@@ -1754,17 +1914,27 @@ def verify_command(name, args, results):
         except SyntaxError:
             return None
         mods = []
-        for m in (97, 89):
+        for m in (97, 89, 101):
             got = _eval_mod(tree, m)
             if got is None:
                 mods = None
                 break
             mods.append(got)
         if mods is not None:
-            for m, got in zip((97, 89), mods):
+            for m, got in zip((97, 89, 101), mods):
                 if v % m != got:
                     _verify_fail(f"expr mod {m} (modular re-evaluation) mismatch")
-            return "result mod 97/89 via modular re-evaluation agrees"
+            if CFG_VERIFY_EXTRA:
+                try:
+                    exact = eval_node(tree)
+                except ValueError:
+                    return ("result mod 97/89/101 via modular re-evaluation "
+                            "agrees (exact re-evaluation not possible)")
+                if exact != v:
+                    _verify_fail("expr exact re-evaluation mismatch")
+                return ("result mod 97/89/101 via modular re-evaluation "
+                        "agrees; exact re-evaluation agrees")
+            return "result mod 97/89/101 via modular re-evaluation agrees"
         # The modular check cannot cover this expression (e.g. a huge
         # exponent): fall back to an exact re-evaluation with the same
         # evaluator and compare residues, so every expr result still
@@ -1774,10 +1944,12 @@ def verify_command(name, args, results):
         except ValueError:
             return ("unverified: expression could not be re-evaluated "
                     "for checking")
-        for m in (97, 89):
+        if CFG_VERIFY_EXTRA and exact != v:
+            _verify_fail("expr exact re-evaluation mismatch")
+        for m in (97, 89, 101):
             if v % m != exact % m:
                 _verify_fail(f"expr mod {m} (exact re-evaluation) mismatch")
-        return ("result mod 97/89 via exact re-evaluation agrees "
+        return ("result mod 97/89/101 via exact re-evaluation agrees "
                 "(modular check does not cover this expression)")
 
     if name == "frac":
@@ -1814,24 +1986,44 @@ def verify_command(name, args, results):
             tol = Decimal(10) ** (-(prec - 2)) * max(Decimal(1), abs(Decimal(n)))
             if diff > tol:
                 _verify_fail("dsqrt d² does not agree with n to prec digits")
+        # Tight check: Newton iteration at prec+10 digits, rounded back
+        # to prec, must agree exactly. The d² check above uses a
+        # 10^-(prec-2) tolerance, so a 1-ulp (last-digit) tamper slips
+        # through it; an exact recomputation catches it.
+        if _dec_round(_sqrt_newton(_decimal_from_text(n), prec), prec) != d:
+            _verify_fail("dsqrt Newton recomputation (prec+10) mismatch")
         _check_digits_row(results, CFG_PREC, "dsqrt")
-        return "d² agrees with n to prec digits"
+        return ("d² agrees with n to prec digits; Newton recomputation "
+                "at prec+10 agrees exactly")
 
     if name == "pi":
         with _decimal_ctx(CFG_PREC):
             alt = _pi_machin(CFG_PREC)
             if abs(v - alt) > Decimal(10) ** (-(CFG_PREC - 2)):
                 _verify_fail("pi Machin-formula cross-check mismatch")
+        # Tight check: Machin at prec+10 digits, rounded back to prec,
+        # must agree exactly — a 1-ulp tamper slips through the
+        # 10^-(prec-2) tolerance above.
+        if _dec_round(_pi_machin(CFG_PREC + 10), CFG_PREC) != v:
+            _verify_fail("pi Machin recomputation (prec+10) mismatch")
         _check_digits_row(results, CFG_PREC, "pi")
-        return "Machin's formula (16·arctan(1/5) − 4·arctan(1/239)) agrees"
+        return ("Machin's formula (16·arctan(1/5) − 4·arctan(1/239)) "
+                "agrees; recomputed at prec+10 agrees exactly")
 
     if name == "e":
         with _decimal_ctx(CFG_PREC):
             alt = Decimal(1).exp()
             if abs(v - alt) > Decimal(10) ** (-(CFG_PREC - 2)):
                 _verify_fail("e Decimal.exp(1) cross-check mismatch")
+        # Tight check: Decimal.exp(1) at prec+10 digits, rounded back
+        # to prec, must agree exactly.
+        with _decimal_ctx(CFG_PREC + 10):
+            alt10 = Decimal(1).exp()
+        if _dec_round(alt10, CFG_PREC) != v:
+            _verify_fail("e Decimal.exp(1) recomputation (prec+10) mismatch")
         _check_digits_row(results, CFG_PREC, "e")
-        return "Decimal.exp(1) agrees"
+        return ("Decimal.exp(1) agrees; recomputed at prec+10 agrees "
+                "exactly")
 
     if name == "dexp":
         x = _decimal_from_text(args[0])
@@ -1840,8 +2032,15 @@ def verify_command(name, args, results):
             if abs(back - x) > Decimal(10) ** (-(CFG_PREC - 2)) * max(
                     Decimal(1), abs(x)):
                 _verify_fail("dexp ln(exp(x)) != x")
+        # Tight check: recompute exp(x) at prec+10 digits (the inverse
+        # check above cannot see a 1-ulp tamper: the rounded value
+        # itself carries up to 0.5 ulp of error into ln).
+        with _decimal_ctx(CFG_PREC + 10):
+            alt10 = x.exp()
+        if _dec_round(alt10, CFG_PREC) != v:
+            _verify_fail("dexp Decimal.exp recomputation (prec+10) mismatch")
         _check_digits_row(results, CFG_PREC, "dexp")
-        return "ln(exp(x)) = x"
+        return ("ln(exp(x)) = x; recomputed at prec+10 agrees exactly")
 
     if name == "dln":
         x = _decimal_from_text(args[0])
@@ -1850,8 +2049,14 @@ def verify_command(name, args, results):
             if abs(back - x) > Decimal(10) ** (-(CFG_PREC - 2)) * max(
                     Decimal(1), abs(x)):
                 _verify_fail("dln exp(ln(x)) != x")
+        # Tight check: recompute ln(x) at prec+10 digits, for the same
+        # reason as dexp (the inverse check cannot see a 1-ulp tamper).
+        with _decimal_ctx(CFG_PREC + 10):
+            alt10 = x.ln()
+        if _dec_round(alt10, CFG_PREC) != v:
+            _verify_fail("dln Decimal.ln recomputation (prec+10) mismatch")
         _check_digits_row(results, CFG_PREC, "dln")
-        return "exp(ln(x)) = x"
+        return ("exp(ln(x)) = x; recomputed at prec+10 agrees exactly")
 
     return None
 
@@ -3163,11 +3368,20 @@ def eval_node(node, depth=0):
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
             and node.func.id in ALLOWED_FUNCS and not node.keywords:
         args = [eval_node(a, depth + 1) for a in node.args]
-        return ALLOWED_FUNCS[node.func.id](*args)
+        try:
+            return ALLOWED_FUNCS[node.func.id](*args)
+        except TypeError:
+            # Wrong argument count (all args here are ints, so a
+            # TypeError from the call is an arity mismatch). Report it
+            # as a clean error instead of leaking a traceback.
+            raise ValueError(
+                f"{node.func.id}: wrong number of arguments "
+                f"({len(args)} given)")
     raise ValueError("unsupported expression")
 
 
 def cmd_expr(text: str):
+    text = text.strip()
     if len(text) > MAX_EXPR_LEN:
         raise ValueError(
             f"expression too long (max {MAX_EXPR_LEN} characters)")
@@ -3266,7 +3480,7 @@ def smart(text: str):
     m = re.fullmatch(r"[Dd]igits\((.+)\)", t)
     if m:
         return cmd_digits(m.group(1))
-    m = re.fullmatch(r"[Ff]rombase\(\s*\"?([0-9A-Za-z]+)\"?\s*,\s*(\d+)\s*\)", t)
+    m = re.fullmatch(r"[Ff]rombase\(\s*[\"']?([0-9A-Za-z]+)[\"']?\s*,\s*(\d+)\s*\)", t)
     if m:
         return cmd_frombase(m.group(1), int(m.group(2)))
     for name, fn in (("dsqrt", cmd_dsqrt), ("dexp", cmd_dexp),

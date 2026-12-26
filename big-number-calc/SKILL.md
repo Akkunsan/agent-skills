@@ -173,10 +173,10 @@ Every result carries a `verified:` row naming the independent check that was run
 | Command | Always-on check | `--verify` extra |
 | --- | --- | --- |
 | `bits` | identities: unsigned max + 1 = 2^N; signed max + 1 = 2^(N-1) | — |
-| `pow` | digit-count estimate + result mod 97/89 | independent binary exponentiation recomputation |
-| `fact` | digit count via lgamma; trailing zeros via Legendre's formula | product-tree recomputation |
-| `comb` | C(n,k) mod 97 via Lucas' theorem | factorial-ratio recomputation (n ≤ 10000) |
-| `perm` | P(n,k) mod 1009 via direct product | — |
+| `pow` | digit-count estimate + result mod 97/89/101 | independent binary exponentiation recomputation |
+| `fact` | digit count via lgamma; trailing zeros via Legendre's formula; n! mod 97/89 | product-tree recomputation |
+| `comb` | C(n,k) mod 97/89 via Lucas' theorem | factorial-ratio recomputation (n ≤ 10000) |
+| `perm` | P(n,k) mod 1009/101 via direct product | falling-product recomputation (k ≤ 1000) |
 | `gcd` | divides both inputs; cofactors coprime; non-negative | — |
 | `lcm` | divisible by both; equals a·b/gcd | — |
 | `modpow` | independent binary exponentiation | — |
@@ -186,33 +186,33 @@ Every result carries a `verified:` row naming the independent check that was run
 | `factor` | factors multiply to N; all factors pass Miller-Rabin (13 bases) + Baillie-PSW — proven prime below 3.3×10²⁴, probable prime above | — |
 | `phi` | Euler product formula n·∏(1−1/p) | — |
 | `isqrt` / `icbrt` | r² ≤ n < (r+1)² / r³ ≤ n < (r+1)³ | — |
-| `fib` | F(n) mod 97/89/101 via matrix exponentiation + Cassini's identity F(n+1)·F(n−1) − F(n)² = (−1)^n (from the cached pair when available) | matrix-exponentiation recomputation |
+| `fib` | F(n) mod 97/89/101/103 via matrix exponentiation + Cassini's identity F(n+1)·F(n−1) − F(n)² = (−1)^n (from the cached pair when available) | matrix-exponentiation recomputation |
 | `modinv` | a·inv ≡ 1 (mod m) | — |
 | `egcd` | Ax + By = gcd | — |
 | `digits` | logarithmic estimate + consistency with bit-length bounds; exact recount when the value is small enough | — |
 | `digitsum` | exact digit sum agrees; digital root agrees | — |
 | `tobase` / `frombase` | round-trip through the other direction | — |
-| `catalan` | Catalan mod 97/89/101 via Lucas' theorem (skips a modulus dividing n+1); exact recomputation when all three divide n+1 | — |
+| `catalan` | Catalan mod 97/89/101 via Lucas' theorem (checks every modulus not dividing n+1); exact recomputation when all three divide n+1 | multiplicative-recurrence recomputation (n ≤ 10000) |
 | `bernoulli` | denominator matches von Staudt–Clausen; numerator satisfies the recursive identity Σ C(n+1,j)·B_j = 0 | — |
 | `faulhaber` | direct summation (n ≤ 1000) | — |
-| `stirling2` / `stirling1` | mod 97 via the recurrence (table ≤ 500,000 cells) | — |
-| `partition` | p(n) mod 97 via the pentagonal recurrence (n ≤ 2000) | — |
-| `bell` | Bell(n) mod 97 via the Bell triangle (n ≤ 500) | — |
+| `stirling2` / `stirling1` | mod 97/89 via the recurrence (table ≤ 500,000 cells) | exact recurrence-DP recomputation (stirling2, n ≤ 200, k ≤ 100) / falling-factorial polynomial recomputation (stirling1, n ≤ 200) |
+| `partition` | p(n) mod 97/89 via the pentagonal recurrence (n ≤ 2000) | coin-change DP recomputation (n ≤ 1000) |
+| `bell` | Bell(n) mod 97/89 via the Bell triangle (n ≤ 500) | sum of Stirling numbers (n ≤ 100) |
 | `harmonic` | direct summation (exact, n ≤ 1000) | — |
 | `mobius` | re-derived from the verified factorization | — |
-| `primorial` | product mod 97 via an independent sieve (n ≤ 100000) | — |
+| `primorial` | product mod 97/89 via an independent sieve (n ≤ 100000) | trial-division recomputation (n ≤ 10000) |
 | `legendre` / `jacobi` | agrees with the Jacobi / Legendre symbol (independent algorithm) | — |
 | `pell` | x² − Dy² = 1; matches the minimal positive solution (first convergent of √D satisfying the equation) | — |
 | `tonelli` | x² ≡ n (mod p), smallest root; Euler criterion for "no solution" (residue must be exactly p−1, since n ≡ 0 also gives a non-1 residue but has a root) | — |
 | `lucas` | direct binomial (n < 10000) or factorial method (p-adic valuation + Wilson) | — |
 | `carmichael` | recomputed from the factorization (lcm of prime-power lambdas) — proves minimality | — |
-| `expr` | result mod 97/89 via modular re-evaluation (+, −, *, **, //, %, function calls); exact re-evaluation when the modular check cannot apply (the row names which ran) | — |
+| `expr` | result mod 97/89/101 via modular re-evaluation (+, −, *, **, //, %, function calls); exact re-evaluation when the modular check cannot apply (the row names which ran) | exact re-evaluation (full value) |
 | `frac` | value × den = num; numerator and denominator coprime | — |
 | `radd` / `rsub` / `rmul` / `rdiv` | inverse-operation check | — |
-| `dsqrt` | d² agrees with n to prec digits | — |
-| `pi` | Machin's formula (16·arctan(1/5) − 4·arctan(1/239)) agrees | — |
-| `e` | Decimal.exp(1) agrees | — |
-| `dexp` / `dln` | ln(exp(x)) = x / exp(ln(x)) = x | — |
+| `dsqrt` | d² agrees with n to prec digits; Newton recomputation at prec+10 agrees exactly | — |
+| `pi` | Machin's formula (16·arctan(1/5) − 4·arctan(1/239)) agrees; recomputed at prec+10 agrees exactly | — |
+| `e` | Decimal.exp(1) agrees; recomputed at prec+10 agrees exactly | — |
+| `dexp` / `dln` | ln(exp(x)) = x / exp(ln(x)) = x; recomputed at prec+10 agrees exactly | — |
 
 When no check applies (e.g. a check would need the full value materialized, or the table is too large), the row says `skipped: ...` and names the reason. The shared factorization used by `factor`/`phi`/`mobius`/`carmichael` is itself verified at the source (product equals N, every factor prime — checked with Miller-Rabin (13 bases) + Baillie-PSW, the same standard as `factor` itself) before it is used or cached.
 ### Guarantee scope — what is proven, what is probable
@@ -293,4 +293,4 @@ There is no mathematical limit on digit count (Python arbitrary precision). The 
 
 ## Tests
 
-`tests/verify_bigcalc.py` (97 checks), `tests/verify_new_features.py` (85 checks), and `tests/verify_tamper.py` (138 checks) run the documented examples, the newer features, and systematic intentional-corruption tests against the script — 320 checks in total. `verify_tamper.py` corrupts one result field per command and asserts the verifier catches it; of its 138 checks, 111 actually catch a tamper, 17 confirm known gaps, 6 confirm design skips, and 4 confirm fixed regressions (a computation that used to crash now succeeds, or a corrupt cache is discarded and recomputed). Cases the verifier legitimately cannot catch (e.g. a tamper that preserves every checked residue) are recorded in its output as known gaps with the reason, never forced to pass. Run them from the skill directory as `python3 tests/verify_bigcalc.py scripts/bigcalc.py`.
+`tests/verify_bigcalc.py` (97 checks), `tests/verify_new_features.py` (85 checks), and `tests/verify_tamper.py` (156 checks) run the documented examples, the newer features, and systematic intentional-corruption tests against the script — 338 checks in total. `verify_tamper.py` corrupts one result field per command and asserts the verifier catches it; of its 156 checks, 136 actually catch a tamper, 6 confirm design skips, and 14 confirm fixed regressions (a computation that used to crash now succeeds, a corrupt cache is discarded and recomputed, or a parser edge case is handled). No known gaps remain: every tamper the suite tries is now caught. Cases the verifier legitimately cannot catch would be recorded in its output as known gaps with the reason, never forced to pass. Run them from the skill directory as `python3 tests/verify_bigcalc.py scripts/bigcalc.py`.

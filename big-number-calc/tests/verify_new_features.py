@@ -92,15 +92,15 @@ check_err("dln zero", ["dln", "0"], "non-positive")
 check_err("frac zero den", ["frac", "1", "0"], "denominator")
 
 # ---- item 5: version, receipts ----
-check("version cmd", ["version"], ["1.2.4"])
-check("--version flag", ["--version"], ["1.2.4"])
+check("version cmd", ["version"], ["1.2.5"])
+check("--version flag", ["--version"], ["1.2.5"])
 with tempfile.TemporaryDirectory() as td:
     rc_path = os.path.join(td, "rc.json")
     rc, out = run(["--receipt", rc_path, "fact(100)"])
     assert rc == 0, out
     with open(rc_path) as f:
         rec = json.load(f)
-    assert rec["version"] == "1.2.4", rec
+    assert rec["version"] == "1.2.5", rec
     assert rec["argv"] == ["fact(100)"], rec
     assert rec["python"].startswith("3."), rec
     assert len(rec["results_hash"]) == 64, rec

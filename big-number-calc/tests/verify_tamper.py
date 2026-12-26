@@ -120,6 +120,28 @@ def check_ok(name, fn):
     print(f"pass {name}")
 
 
+def check_raises_valueerror(name, fn):
+    """A regression check: fn() must raise ValueError (and nothing else).
+    Used for inputs that used to crash with an uncaught exception
+    (e.g. wrong argument counts in the expr path)."""
+    global PASS, FAIL
+    try:
+        fn()
+    except ValueError as e:
+        PASS += 1
+        REGRESSION.append(name)
+        print(f"pass {name} (ValueError: {e})")
+        return
+    except Exception as e:
+        FAIL += 1
+        FAILURES.append(f"{name}: raised {type(e).__name__}: {e}")
+        print(f"FAIL {name}: raised {type(e).__name__}: {e}")
+        return
+    FAIL += 1
+    FAILURES.append(f"{name}: no error raised")
+    print(f"FAIL {name}: no error raised")
+
+
 def check_gap(name, vname, args, results, reason):
     global PASS, FAIL
     try:
@@ -165,10 +187,7 @@ check_caught("bits 2^N+1", "bits", (128,), mut(r, 0, lambda v: v + 1))
 # pow: mod 97/89 spot check + digit estimate
 r = raw("pow", 2, 100)
 check_caught("pow +1", "pow", (2, 100), mut(r, 0, lambda v: v + 1))
-check_gap("pow +8633 (97*89)", "pow", (2, 100), mut(r, 0, lambda v: v + 8633),
-          "mod-preserving tamper: a spot check with fixed moduli cannot "
-          "catch a tamper that preserves all checked residues; only the "
-          "--verify full recomputation catches it")
+check_caught("pow +8633 (97*89)", "pow", (2, 100), mut(r, 0, lambda v: v + 8633),)
 with flags(CFG_VERIFY_EXTRA=True):
     check_caught("pow +8633 (--verify)", "pow", (2, 100),
                  mut(r, 0, lambda v: v + 8633))
@@ -176,10 +195,7 @@ with flags(CFG_VERIFY_EXTRA=True):
 # fact: lgamma digit count + Legendre trailing zeros
 r = raw("fact", 100)
 check_caught("fact +1 [ad-hoc]", "fact", (100,), mut(r, 0, lambda v: v + 1))
-check_gap("fact +10^24", "fact", (100,), mut(r, 0, lambda v: v + 10 ** 24),
-          "preserves both the digit count and the 24 trailing zeros, so "
-          "both cheap checks pass; only the --verify product-tree "
-          "recomputation catches it")
+check_caught("fact +10^24", "fact", (100,), mut(r, 0, lambda v: v + 10 ** 24),)
 with flags(CFG_VERIFY_EXTRA=True):
     check_caught("fact +10^24 (--verify)", "fact", (100,),
                  mut(r, 0, lambda v: v + 10 ** 24))
@@ -187,19 +203,18 @@ with flags(CFG_VERIFY_EXTRA=True):
 # comb: C(n,k) mod 97 via Lucas
 r = raw("comb", 100, 50)
 check_caught("comb +1", "comb", (100, 50), mut(r, 0, lambda v: v + 1))
-check_gap("comb +97", "comb", (100, 50), mut(r, 0, lambda v: v + 97),
-          "mod-97 spot check; a +97 tamper preserves the residue; only "
-          "the --verify factorial-ratio recomputation catches it")
+check_caught("comb +97", "comb", (100, 50), mut(r, 0, lambda v: v + 97),)
 with flags(CFG_VERIFY_EXTRA=True):
     check_caught("comb +97 (--verify)", "comb", (100, 50),
                  mut(r, 0, lambda v: v + 97))
 
-# perm: P(n,k) mod 1009 via direct product (no --verify extra exists)
+# perm: P(n,k) mod 1009/101 via direct product
 r = raw("perm", 100, 5)
 check_caught("perm +1", "perm", (100, 5), mut(r, 0, lambda v: v + 1))
-check_gap("perm +1009", "perm", (100, 5), mut(r, 0, lambda v: v + 1009),
-          "mod-1009 spot check; a +1009 tamper preserves the residue and "
-          "there is no --verify recomputation for perm")
+check_caught("perm +1009", "perm", (100, 5), mut(r, 0, lambda v: v + 1009),)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("perm +1009 (--verify)", "perm", (100, 5),
+                 mut(r, 0, lambda v: v + 1009))
 
 # gcd: divides both inputs, cofactors coprime (exact)
 r = raw("gcd", 12, 18)
@@ -291,10 +306,8 @@ check_caught("fib(1000) +1 [ad-hoc]", "fib", (1000,),
              mut(r, 0, lambda v: v + 1))
 with flags(CFG_NO_CACHE=True):
     r = raw("fib", 100)
-    check_gap("fib +871933 (--no-cache, no --verify)", "fib", (100,),
-              mut(r, 0, lambda v: v + 871933),
-              "preserves mod 97/89/101, and with the cache off there is "
-              "no cached pair for Cassini and no --verify recomputation")
+    check_caught("fib +871933 (--no-cache, no --verify)", "fib", (100,),
+              mut(r, 0, lambda v: v + 871933),)
 with flags(CFG_NO_CACHE=True, CFG_VERIFY_EXTRA=True):
     r = raw("fib", 100)
     check_caught("fib +871933 (--no-cache, --verify)", "fib", (100,),
@@ -342,9 +355,10 @@ check_caught("frombase 255->254", "frombase", ("ff", 16),
 # catalan: mod 97 via Lucas
 r = raw("catalan", 10)
 check_caught("catalan +1", "catalan", (10,), mut(r, 0, lambda v: v + 1))
-check_gap("catalan +97", "catalan", (10,), mut(r, 0, lambda v: v + 97),
-          "mod-97 spot check; a +97 tamper preserves the residue and "
-          "there is no --verify recomputation for catalan")
+check_caught("catalan +97", "catalan", (10,), mut(r, 0, lambda v: v + 97),)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("catalan +97 (--verify)", "catalan", (10,),
+                 mut(r, 0, lambda v: v + 97))
 # catalan(96): n+1 = 97, so the mod-97 check used to crash the normal
 # computation ("base is not invertible"); the verifier now falls back
 # to mod 89 (then 101, then an exact recomputation).
@@ -380,10 +394,11 @@ check_skip("faulhaber n>1000 skipped", "faulhaber", (2000, 3),
 r = raw("stirling2", 10, 3)
 check_caught("stirling2 +1", "stirling2", (10, 3),
              mut(r, 0, lambda v: v + 1))
-check_gap("stirling2 +97", "stirling2", (10, 3),
-          mut(r, 0, lambda v: v + 97),
-          "mod-97 spot check; a +97 tamper preserves the residue and "
-          "there is no --verify recomputation for stirling2")
+check_caught("stirling2 +97", "stirling2", (10, 3),
+          mut(r, 0, lambda v: v + 97),)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("stirling2 +97 (--verify)", "stirling2", (10, 3),
+                 mut(r, 0, lambda v: v + 97))
 r = raw("stirling2", 1000, 600)
 check_skip("stirling2 n*k>500000 skipped", "stirling2", (1000, 600),
            mut(r, 0, lambda v: v + 1))
@@ -392,19 +407,21 @@ check_skip("stirling2 n*k>500000 skipped", "stirling2", (1000, 600),
 r = raw("stirling1", 5, 2)
 check_caught("stirling1 +1", "stirling1", (5, 2),
              mut(r, 0, lambda v: v + 1))
-check_gap("stirling1 +97", "stirling1", (5, 2),
-          mut(r, 0, lambda v: v + 97),
-          "mod-97 spot check; a +97 tamper preserves the residue and "
-          "there is no --verify recomputation for stirling1")
+check_caught("stirling1 +97", "stirling1", (5, 2),
+          mut(r, 0, lambda v: v + 97),)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("stirling1 +97 (--verify)", "stirling1", (5, 2),
+                 mut(r, 0, lambda v: v + 97))
 
 # partition: mod 97 via the pentagonal recurrence; skipped when n > 2000
 r = raw("partition", 100)
 check_caught("partition +1", "partition", (100,),
              mut(r, 0, lambda v: v + 1))
-check_gap("partition +97", "partition", (100,),
-          mut(r, 0, lambda v: v + 97),
-          "mod-97 spot check; a +97 tamper preserves the residue and "
-          "there is no --verify recomputation for partition")
+check_caught("partition +97", "partition", (100,),
+          mut(r, 0, lambda v: v + 97),)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("partition +97 (--verify)", "partition", (100,),
+                 mut(r, 0, lambda v: v + 97))
 r = raw("partition", 3000)
 check_skip("partition n>2000 skipped", "partition", (3000,),
            mut(r, 0, lambda v: v + 1))
@@ -412,9 +429,10 @@ check_skip("partition n>2000 skipped", "partition", (3000,),
 # bell: mod 97 via the Bell triangle; skipped when n > 500
 r = raw("bell", 10)
 check_caught("bell +1", "bell", (10,), mut(r, 0, lambda v: v + 1))
-check_gap("bell +97", "bell", (10,), mut(r, 0, lambda v: v + 97),
-          "mod-97 spot check; a +97 tamper preserves the residue and "
-          "there is no --verify recomputation for bell")
+check_caught("bell +97", "bell", (10,), mut(r, 0, lambda v: v + 97),)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("bell +97 (--verify)", "bell", (10,),
+                 mut(r, 0, lambda v: v + 97))
 r = raw("bell", 501)
 check_skip("bell n>500 skipped", "bell", (501,),
            mut(r, 0, lambda v: v + 1))
@@ -442,9 +460,10 @@ check_caught("mobius 0->1", "mobius", (12,), mut(r, 0, lambda v: 1))
 r = raw("primorial", 10)
 check_caught("primorial +1", "primorial", (10,),
              mut(r, 0, lambda v: v + 1))
-check_gap("primorial +97", "primorial", (10,), mut(r, 0, lambda v: v + 97),
-          "mod-97 spot check; a +97 tamper preserves the residue and "
-          "there is no --verify recomputation for primorial")
+check_caught("primorial +97", "primorial", (10,), mut(r, 0, lambda v: v + 97),)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("primorial +97 (--verify)", "primorial", (10,),
+                 mut(r, 0, lambda v: v + 97))
 r = raw("primorial", 100001)
 check_skip("primorial n>100000 skipped", "primorial", (100001,),
            mut(r, 0, lambda v: v + 1))
@@ -517,10 +536,11 @@ check_caught("carmichael ->160 (multiple of lambda)", "carmichael", (561,),
 # re-evaluation fallback when the modular check cannot apply
 r = raw("expr", "2^10+3")
 check_caught("expr +1", "expr", ("2^10+3",), mut(r, 0, lambda v: v + 1))
-check_gap("expr +8633 (97*89)", "expr", ("2^10+3",),
-          mut(r, 0, lambda v: v + 8633),
-          "mod-preserving tamper; no --verify recomputation exists "
-          "for expr")
+check_caught("expr +8633 (97*89)", "expr", ("2^10+3",),
+          mut(r, 0, lambda v: v + 8633),)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("expr +8633 (--verify)", "expr", ("2^10+3",),
+                 mut(r, 0, lambda v: v + 8633))
 r = raw("expr", "100//3")
 check_caught("expr 100//3 +1", "expr", ("100//3",),
              mut(r, 0, lambda v: v + 1))
@@ -556,10 +576,8 @@ for _cmd, _arg, _last in (("dsqrt", "2", "1e-49"), ("pi", None, "1e-49"),
     r = raw(_cmd, *_args)
     check_caught(f"{_cmd} +1e-9", _cmd, _args,
                  mut(r, 0, lambda v: _dec_add(v, "1e-9")))
-    check_gap(f"{_cmd} last-digit tamper", _cmd, _args,
-              mut(r, 0, lambda v: _dec_add(v, _last)),
-              "the decimal checks use a 10^-(prec-2) tolerance, so a "
-              "tamper in the last ~2 significant digits is not caught")
+    check_caught(f"{_cmd} last-digit tamper", _cmd, _args,
+              mut(r, 0, lambda v: _dec_add(v, _last)),)
     check_caught(f"{_cmd} digits row tampered", _cmd, _args,
                  mut(r, 1, lambda v: v + 1))
 
@@ -578,6 +596,30 @@ def _cache_corrupt_case(name, cmd, args, entry, expect):
             raise AssertionError(
                 f"wrong value after corrupt cache: {results[0][1]!r}")
     check_ok(name, fn)
+
+
+# [v1.2.5] Wrong argument counts in the expr path must raise a clean
+# ValueError, not an uncaught TypeError (found by NOOB). Too many args
+# and too few args alike.
+for _expr in ["legendre(13, 0, 7)", "mobius(3, 11)", "phi(5, 1, 1000)",
+              "fact(3, 7, 10)", "stirling2(11)", "isqrt(97, 0)",
+              "lucas(3)", "primorial(10, 7)"]:
+    check_raises_valueerror(f"arity expr {_expr}",
+                            lambda e=_expr: m.cmd_expr(e))
+
+
+# [v1.2.5] Parser fixes (found by NOOB): whitespace inside
+# function-call parentheses, and single-quoted strings for frombase.
+def _gcd_space_ok():
+    if m.smart("gcd(12, 18)")[0][1] != 6:
+        raise AssertionError("gcd(12, 18) must be 6")
+check_ok("gcd with space after comma", _gcd_space_ok)
+
+
+def _frombase_squote_ok():
+    if m.smart("frombase('ff',16)")[0][1] != 255:
+        raise AssertionError("frombase('ff',16) must be 255")
+check_ok("frombase with single quotes", _frombase_squote_ok)
 
 
 _ver = m.__version__
