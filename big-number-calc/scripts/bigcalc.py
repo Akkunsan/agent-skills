@@ -74,14 +74,17 @@ import multiprocessing as mp
 import os
 import random
 import re
-import resource
+try:
+    import resource  # Unix only; absent on Windows
+except ImportError:
+    resource = None
 import signal
 import sys
 import time
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 # --- configuration (flags override env vars override these defaults) ---
 DEFAULT_TIMEOUT = 300.0      # seconds of wall clock per run
@@ -279,15 +282,19 @@ def _digits_lgamma(n: int) -> int:
 def _peak_rss_kib():
     """Peak resident memory (KiB) of this process and of waited-for
     children (workers), where the platform reports it."""
+    if resource is None:
+        return None, None  # no resource module (e.g. Windows)
     try:
         own = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     except (ValueError, OSError):
-        own = 0
+        own = None
     try:
         children = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     except (ValueError, OSError):
-        children = 0
-    return own, children
+        children = None
+    if own is None and children is None:
+        return None, None  # getrusage unavailable: unmeasured, not zero
+    return own or 0, children or 0
 
 
 def _decimal_ctx(prec: int):
@@ -825,18 +832,6 @@ def _binpow(base: int, exp: int) -> int:
     return r
 
 
-def _fib_mod(n: int, m: int) -> int:
-    """F(n) mod m via an independent modular fast-doubling."""
-    def pair(k):
-        if k == 0:
-            return (0, 1)
-        a, b = pair(k >> 1)
-        c = (a * ((b * 2 - a) % m)) % m
-        d = (a * a + b * b) % m
-        return (d, (c + d) % m) if k & 1 else (c, d)
-    return pair(n)[0]
-
-
 def _fib_matrix(n: int) -> int:
     """F(n) via 2x2 matrix exponentiation (independent of fast doubling)."""
     def mat_mult(A, B):
@@ -853,6 +848,26 @@ def _fib_matrix(n: int) -> int:
         base = mat_mult(base, base)
         e >>= 1
     return result[0][1]
+
+
+def _fib_matrix_mod(n: int, m: int) -> int:
+    """F(n) mod m via 2x2 matrix exponentiation (independent of the
+    fast-doubling computation). All arithmetic stays mod m, so it is
+    cheap for any n."""
+    def mat_mult(A, B):
+        return (((A[0][0] * B[0][0] + A[0][1] * B[1][0]) % m,
+                 (A[0][0] * B[0][1] + A[0][1] * B[1][1]) % m),
+                ((A[1][0] * B[0][0] + A[1][1] * B[1][0]) % m,
+                 (A[1][0] * B[0][1] + A[1][1] * B[1][1]) % m))
+    result = ((1, 0), (0, 1))
+    base = ((1, 1), (1, 0))
+    e = n
+    while e:
+        if e & 1:
+            result = mat_mult(result, base)
+        base = mat_mult(base, base)
+        e >>= 1
+    return result[0][1] % m
 
 
 def _lucas_uv(n: int, D: int, P: int, Q: int, k: int):
@@ -1256,14 +1271,29 @@ def verify_command(name, args, results):
     if name == "fib":
         n = args[0]
         for p in (97, 89, 101):
-            if v % p != _fib_mod(n, p):
-                _verify_fail(f"fib mod {p} (modular doubling) mismatch")
+            if v % p != _fib_matrix_mod(n, p):
+                _verify_fail(f"fib mod {p} (matrix exponentiation) mismatch")
+        # Cassini's identity: F(n+1)*F(n-1) - F(n)^2 = (-1)^n, with
+        # F(n-1) = F(n+1) - F(n). It checks an algebraic identity of
+        # the result, independent of the recurrence that computed it.
+        # The pair is read from the cache only (never recomputed here).
+        cassini = ""
+        if not CFG_NO_CACHE:
+            entry = _cache_get(_cache_key("fibpair", n))
+            if entry is not None:
+                fn, fn1 = int(entry["f"]), int(entry["g"])
+                if fn != v:
+                    _verify_fail("fib cached pair disagrees with result")
+                if fn1 * (fn1 - fn) - fn * fn != (-1) ** n:
+                    _verify_fail("fib Cassini identity mismatch")
+                cassini = "; Cassini's identity holds"
         if CFG_VERIFY_EXTRA:
             if _fib_matrix(n) != v:
                 _verify_fail("fib matrix-exponentiation mismatch")
-            return ("F(n) mod 97/89/101 via modular doubling; "
-                    "matrix-exponentiation recomputation agrees")
-        return "F(n) mod 97/89/101 via modular fast doubling agrees"
+            return ("F(n) mod 97/89/101 via matrix exponentiation; "
+                    "matrix-exponentiation recomputation agrees" + cassini)
+        return ("F(n) mod 97/89/101 via matrix exponentiation agrees"
+                + cassini)
 
     if name == "modinv":
         a, m = args
@@ -3280,9 +3310,13 @@ def main(argv=None):
     display = list(results)
     if CFG_STATS:
         own, children = _peak_rss_kib()
-        peak = max(own, children)
         display.append(("elapsed", f"{elapsed:.2f} s"))
-        display.append(("peak memory", f"{peak / 1024:.1f} MiB"))
+        if own is None:
+            display.append(("peak memory",
+                            "n/a (not measured on this platform)"))
+        else:
+            peak = max(own, children)
+            display.append(("peak memory", f"{peak / 1024:.1f} MiB"))
     if receipt_path:
         try:
             _write_receipt(receipt_path, rest, core)

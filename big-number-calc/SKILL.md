@@ -186,7 +186,7 @@ Every result carries a `verified:` row naming the independent check that was run
 | `factor` | factors multiply to N; all factors prime | — |
 | `phi` | Euler product formula n·∏(1−1/p) | — |
 | `isqrt` / `icbrt` | r² ≤ n < (r+1)² / r³ ≤ n < (r+1)³ | — |
-| `fib` | F(n) mod 97/89/101 via modular fast doubling | matrix-exponentiation recomputation |
+| `fib` | F(n) mod 97/89/101 via matrix exponentiation + Cassini's identity F(n+1)·F(n−1) − F(n)² = (−1)^n (from the cached pair when available) | matrix-exponentiation recomputation |
 | `modinv` | a·inv ≡ 1 (mod m) | — |
 | `egcd` | Ax + By = gcd | — |
 | `digits` | logarithmic estimate + consistency with bit-length bounds; exact recount when the value is small enough | — |
@@ -220,7 +220,8 @@ When no check applies (e.g. a check would need the full value materialized, or t
 
 - **Timeout**: 300 seconds of wall clock per run by default (`--timeout <seconds>` or `BIGCALC_TIMEOUT`). It covers the whole run, including parallel workers and `--verify` re-computation. All documented examples pass with the default.
 - **Output-size limit**: 10,000,000 digits by default (`--max-digits <N>` or `BIGCALC_MAX_DIGITS`). Estimated digit counts are checked before computing where feasible (factorial/power via logarithms); a request over the cap fails with a clean error naming the limit instead of computing.
-- **Stats**: `--stats` appends `elapsed` and `peak memory` (MiB) rows, measured with `time.perf_counter` and `resource.getrusage` (this process plus waited-for workers).
+- **Stats**: `--stats` appends `elapsed` and `peak memory` (MiB) rows, measured with `time.perf_counter` and `resource.getrusage` (this process plus waited-for workers). On platforms without the `resource` module (Windows), peak memory reports n/a (unmeasured, not zero).
+- **Platforms**: the script also runs on Windows. The `resource` import is guarded, the SIGALRM timeout is skipped where unavailable (the run proceeds without a timer), and parallel workers fall back to serial where `fork` is unavailable.
 
 ## Rational numbers and high-precision decimals
 
@@ -239,7 +240,7 @@ Stdlib only (`fractions.Fraction`, `decimal.Decimal`); no floats are used for re
 
 ## Adaptive parallel processing
 
-The script switches between serial and parallel automatically, by problem size and `os.cpu_count()`. Small inputs stay serial (pool startup and pickling big ints cost more than the computation); large inputs use workers. Stdlib `multiprocessing` only (fork). If worker creation fails, it falls back to serial and logs it. Results are identical regardless of worker count (order-independent combining, e.g. product trees). The timeout applies to the whole run; the memory limit accounts for all workers (peak memory reports this process plus waited-for workers).
+The script switches between serial and parallel automatically, by problem size and `os.cpu_count()`. Small inputs stay serial (pool startup and pickling big ints cost more than the computation); large inputs use workers. Stdlib `multiprocessing` only (fork on Unix; Windows has no fork, so it falls back to serial there). If worker creation fails, it falls back to serial and logs it. Results are identical regardless of worker count (order-independent combining, e.g. product trees). The timeout applies to the whole run; the memory limit accounts for all workers (peak memory reports this process plus waited-for workers).
 
 | Command | Parallelized | Threshold |
 | --- | --- | --- |
