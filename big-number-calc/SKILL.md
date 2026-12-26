@@ -78,7 +78,7 @@ python3 <skill-dir>/scripts/bigcalc.py <input>
 - `C(100,50)` — binomial coefficient, `P(100,5)` — permutation
 - `gcd(12,18)` — greatest common divisor, `lcm(12,18)` — least common multiple
 - `modpow(2,1000000,1000000007)` — power modulo (fast even for huge exponents)
-- `isprime(104729)` — primality test (Miller-Rabin)
+- `isprime(104729)` — primality test (Miller-Rabin, 13 bases 2–41; deterministic below 3,317,044,064,679,887,385,961,981)
 - `trail0(100)` — trailing zeros of 100! (computed without the factorial itself)
 - `bitlen(2^64-1)` — bit length, bytes, and which standard widths it fits
 - `factor(360)` — prime factorization, plus divisor count, divisor sum, Euler's totient
@@ -113,10 +113,10 @@ Numeric arguments can be expressions too (e.g. `factor 2^64-1`, `isqrt 10^100`, 
 - `perm <N> <K>` — permutation P(N, K).
 - `gcd <A> <B>` — greatest common divisor, `lcm <A> <B>` — least common multiple.
 - `modpow <base> <exp> <mod>` — power modulo (exponent 0–10,000,000). Fast even for huge exponents.
-- `isprime <N>` — primality test (Miller-Rabin). Deterministic for N < 3.3×10^24; above that a strong probable-prime test with 12 bases.
+- `isprime <N>` — primality test (Miller-Rabin). Deterministic for N < 3.3×10^24 with 13 bases (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41); above that a strong probable-prime test with the same 13 bases.
 - `trail0 <N>` — trailing zeros of N! (Legendre's formula; the factorial itself is not computed).
 - `bitlen "<expression>"` — bit length, bytes, and standard widths the value fits (8/16/32/64/128/256/512/1024). For a negative value the minimal signed width is used.
-- `factor <N>` — prime factorization (Pollard's rho, N < 10^30). Also prints divisor count, divisor sum, and Euler's totient.
+- `factor <N>` — prime factorization (Pollard's rho, N < 10^30, at most 2,000,000 rho iterations per factor search). Also prints divisor count, divisor sum, and Euler's totient.
 - `phi <N>` — Euler's totient φ(N).
 - `isqrt <N>` — integer square root (also says whether it is exact), `icbrt <N>` — integer cube root (negative numbers allowed).
 - `fib <N>` — Fibonacci number (fast doubling, N 0–1,000,000).
@@ -141,7 +141,7 @@ Numeric arguments can be expressions too (e.g. `factor 2^64-1`, `isqrt 10^100`, 
 - `tonelli <N> <P>` — smallest x with x² ≡ n (mod p), p odd prime; "no solution" when none exists.
 - `lucas <N> <K> <P>` — C(n,k) mod p via Lucas' theorem, p prime ≤ 1,000,000.
 - `carmichael <N>` — Carmichael function λ(n) (N < 10^30).
-- `expr "<expression>"` — integer expression. `+ - * // % **` and parentheses, plus `fact(n)`, `comb(n,k)`, `perm(n,k)`, `gcd(a,b)`, `lcm(a,b)`, `modpow(a,b,m)`, `fib(n)`, `isqrt(n)`, `icbrt(n)`, `catalan(n)`, `digitsum(n)`, `digits(n)`, `phi(n)`, `stirling2(n,k)`, `stirling1(n,k)`, `partition(n)`, `bell(n)`, `mobius(n)`, `primorial(n)`, `legendre(a,p)`, `jacobi(a,n)`, `carmichael(n)`, `lucas(n,k,p)`. `/` (float division) is not allowed. The caps listed above apply inside expressions too (e.g. `fact` ≤ 1,000,000, `phi` < 10^30).
+- `expr "<expression>"` — integer expression. `+ - * // % **` and parentheses, plus `fact(n)`, `comb(n,k)`, `perm(n,k)`, `gcd(a,b)`, `lcm(a,b)`, `modpow(a,b,m)`, `fib(n)`, `isqrt(n)`, `icbrt(n)`, `catalan(n)`, `digitsum(n)`, `digits(n)`, `phi(n)`, `stirling2(n,k)`, `stirling1(n,k)`, `partition(n)`, `bell(n)`, `mobius(n)`, `primorial(n)`, `legendre(a,p)`, `jacobi(a,n)`, `carmichael(n)`, `lucas(n,k,p)`. `/` (float division) is not allowed. The caps listed above apply inside expressions too (e.g. `fact` ≤ 1,000,000, `phi` < 10^30). An expression is also capped at 10,000 characters and 100 nesting levels (a long flat a+b+c+… chain counts toward the nesting levels, since + groups left-to-right).
 
 ## Options
 

@@ -77,6 +77,9 @@ MAX_HARMONIC_N = 1000
 MAX_PRIMORIAL_N = 1_000_000
 MAX_LUCAS_P = 1_000_000
 MAX_PELL_D = 1_000_000
+MAX_EXPR_LEN = 10_000   # max characters of one expression
+MAX_EXPR_DEPTH = 100    # max AST nesting depth of one expression
+MAX_RHO_ITERS = 2_000_000  # max Pollard's rho iterations per factor search
 SUBCOMMANDS = ("bits", "pow", "fact", "comb", "perm", "expr",
                "gcd", "lcm", "modpow", "isprime", "trail0", "bitlen",
                "factor", "phi", "isqrt", "icbrt", "fib", "modinv",
@@ -202,10 +205,13 @@ def cmd_modpow(base: int, exp: int, mod: int):
     return [(f"{base}^{exp} mod {mod}", pow(base, exp, mod))]
 
 
-# Miller-Rabin. Bases 2..37 are deterministic for
+# Miller-Rabin. Bases 2..41 (13 bases) are deterministic for
 # n < 3,317,044,064,679,887,385,961,981; above that they are a strong
-# probable-prime test (12 bases).
-_MR_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+# probable-prime test (13 bases). The 13th base matters: with only
+# the first 12 bases (2..37) the bound does not hold, e.g.
+# 318665857834031151167461 is composite yet a strong pseudoprime to
+# all 12 of them (its factors are 399165290221 * 798330580441).
+_MR_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41)
 _MR_DETERMINISTIC_LIMIT = 3317044064679887385961981
 
 
@@ -236,9 +242,9 @@ def _is_prime(n: int) -> bool:
 def cmd_isprime(n: int):
     prime = _is_prime(n)
     if n < _MR_DETERMINISTIC_LIMIT:
-        method = "deterministic (Miller-Rabin, 12 bases)"
+        method = "deterministic (Miller-Rabin, 13 bases)"
     else:
-        method = "probable prime (Miller-Rabin, 12 bases)"
+        method = "probable prime (Miller-Rabin, 13 bases)"
     return [
         ("result", "prime" if prime else "composite"),
         ("method", method),
@@ -283,10 +289,17 @@ def _pollard_rho(n: int) -> int:
         return 2
     if n % 3 == 0:
         return 3
+    iters = 0
     while True:
         c = random.randrange(1, n)
         x, y, d = 2, 2, 1
         while d == 1:
+            iters += 1
+            if iters > MAX_RHO_ITERS:
+                raise ValueError(
+                    "factor: Pollard's rho iteration limit reached "
+                    f"(max {MAX_RHO_ITERS}); try a smaller factor or "
+                    "a different method")
             x = (x * x + c) % n
             y = (y * y + c) % n
             y = (y * y + c) % n
@@ -964,17 +977,20 @@ ALLOWED_FUNCS = {
 }
 
 
-def eval_node(node):
+def eval_node(node, depth=0):
+    if depth > MAX_EXPR_DEPTH:
+        raise ValueError(
+            f"expression too deeply nested (max {MAX_EXPR_DEPTH})")
     if isinstance(node, ast.Expression):
-        return eval_node(node.body)
+        return eval_node(node.body, depth + 1)
     if isinstance(node, ast.Constant) and isinstance(node.value, int) \
             and not isinstance(node.value, bool):
         return node.value
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        v = eval_node(node.operand)
+        v = eval_node(node.operand, depth + 1)
         return -v if isinstance(node.op, ast.USub) else v
     if isinstance(node, ast.BinOp) and isinstance(node.op, ALLOWED_BINOPS):
-        a, b = eval_node(node.left), eval_node(node.right)
+        a, b = eval_node(node.left, depth + 1), eval_node(node.right, depth + 1)
         if isinstance(node.op, ast.Add):
             return a + b
         if isinstance(node.op, ast.Sub):
@@ -997,12 +1013,15 @@ def eval_node(node):
             return a ** b
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
             and node.func.id in ALLOWED_FUNCS and not node.keywords:
-        args = [eval_node(a) for a in node.args]
+        args = [eval_node(a, depth + 1) for a in node.args]
         return ALLOWED_FUNCS[node.func.id](*args)
     raise ValueError("unsupported expression")
 
 
 def cmd_expr(text: str):
+    if len(text) > MAX_EXPR_LEN:
+        raise ValueError(
+            f"expression too long (max {MAX_EXPR_LEN} characters)")
     text = text.replace("^", "**")  # ^ is power, like **
     try:
         tree = ast.parse(text, mode="eval")
