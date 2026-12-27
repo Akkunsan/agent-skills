@@ -13,9 +13,10 @@ Pools (JSON files under the pool dir):
 - state.json: what was already ingested (issue number -> updated_at)
 
 Every pool entry carries "verification_status", one of:
-  整合性確認済み / 再現確認済み / 原因確認済み /
-  未検証・情報不足 / 矛盾あり / 誤検出確認済み
-The last two are never registered in a pool; they go to held.json.
+  consistency-verified / reproduction-confirmed / cause-confirmed /
+  unverified-insufficient-info / contradiction-present /
+  false-positive-confirmed
+The last three are never registered in a pool; they go to held.json.
 
 The same verification applies to NOOB's own findings: a report is
 only as good as its consistency, whoever found it.
@@ -44,9 +45,10 @@ import sys
 import urllib.error
 import urllib.request
 
-CRITICAL_WORDS = ("critical", "重大", "security", "脆弱性", "severity:high",
+CRITICAL_WORDS = ("critical", "security", "severity:high",
                   "severity: critical")
-HELD_STATUSES = ("矛盾あり", "誤検出確認済み")
+HELD_STATUSES = ("contradiction-present", "false-positive-confirmed",
+                 "unverified-insufficient-info")
 
 
 def load_json(path, default):
@@ -123,7 +125,9 @@ def verify_report(rep, target=None):
     cause = (rep.get("cause") or "").strip()
     repro = (rep.get("repro") or "").strip()
     if expected and actual and expected == actual:
-        return "矛盾あり", ["期待値と実際の結果が同じで、矛盾している"]
+        return "contradiction-present", [
+            "Expected and actual results are the same, "
+            "which is a contradiction"]
     reproduced = None
     if repro and target:
         version_ok = True
@@ -134,22 +138,27 @@ def verify_report(rep, target=None):
         if version_ok:
             reproduced = _live_repro(repro, target)
             if reproduced is False:
-                return "誤検出確認済み", ["再現を試みたが不具合が起きなかった"]
+                return "false-positive-confirmed", [
+                    "Tried to reproduce it, but the bug did not occur"]
             if reproduced is True:
-                notes.append("再現確認: 同じ条件で同じ異常が起きた")
+                notes.append("Reproduction confirmed: the same anomaly "
+                             "occurred under the same conditions")
         else:
-            notes.append("再現未確認: 報告のバージョンと検証対象のバージョンが違う")
-    missing = [name for name, v in (("発生条件", conditions),
-                                     ("期待値", expected),
-                                     ("実際の結果", actual),
-                                     ("原因", cause)) if not v]
+            notes.append("Reproduction unconfirmed: the reported version "
+                         "differs from the version under verification")
+    missing = [name for name, v in (("Trigger conditions", conditions),
+                                     ("Expected value", expected),
+                                     ("Actual result", actual),
+                                     ("Cause", cause)) if not v]
     if missing:
-        return "未検証・情報不足", [f"不足情報: {'、'.join(missing)}"] + notes
+        return "unverified-insufficient-info", [
+            f"Missing information: {', '.join(missing)}"] + notes
     if reproduced is True and rep.get("cause_verified"):
-        return "原因確認済み", notes + ["原因確認: 推定された原因が現象と一致する"]
+        return "cause-confirmed", notes + [
+            "Cause confirmed: the estimated cause matches the phenomenon"]
     if reproduced is True:
-        return "再現確認済み", notes
-    return "整合性確認済み", notes
+        return "reproduction-confirmed", notes
+    return "consistency-verified", notes
 
 
 def ingest(pool_dir, reports, target=None):

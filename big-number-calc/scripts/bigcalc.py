@@ -81,10 +81,11 @@ except ImportError:
 import signal
 import sys
 import time
-from decimal import Context, Decimal, InvalidOperation, localcontext
+from decimal import (Context, Decimal, DecimalException, InvalidOperation,
+                     localcontext)
 from fractions import Fraction
 
-__version__ = "1.2.6"
+__version__ = "1.2.7"
 
 # --- configuration (flags override env vars override these defaults) ---
 DEFAULT_TIMEOUT = 300.0      # seconds of wall clock per run
@@ -583,8 +584,14 @@ def _results_entry_valid(entry):
                 return False
         elif kind == "dec":
             try:
-                Decimal(s)
+                d = Decimal(s)
             except Exception:
+                return False
+            # NaN / Infinity / -Infinity parse as Decimals but are
+            # never valid results: a cached NaN used to crash the
+            # computation with decimal.InvalidOperation instead of
+            # being discarded and recomputed.
+            if not d.is_finite():
                 return False
         elif kind != "str":
             return False
@@ -1418,13 +1425,20 @@ def _primorial_trial(n: int) -> int:
 def _sqrt_newton(n: Decimal, prec: int) -> Decimal:
     """sqrt(n) by Newton iteration, independent of Decimal.sqrt.
     Starts from an order-of-magnitude guess; each iteration roughly
-    doubles the correct digits, so 8 iterations reach prec+10."""
+    doubles the correct digits, so iterate until the value stops
+    changing in the working context (at most 100 iterations — about
+    10 doublings cover prec+10 <= 1010 digits from a 1-digit guess).
+    A fixed 8 iterations only reached ~197 digits, so dsqrt failed
+    verification at prec 200 and above."""
     if n == 0:
         return Decimal(0)
     with _decimal_ctx(prec):
         x = Decimal(10) ** ((n.adjusted() + 1) // 2)
-        for _ in range(8):
-            x = (x + n / x) / 2
+        for _ in range(100):
+            nxt = (x + n / x) / 2
+            if nxt == x:
+                return +x
+            x = nxt
         return +x
 
 
@@ -1435,10 +1449,19 @@ def verify_command(name, args, results):
     v = results[0][1] if results else None
 
     if name == "bits":
+        n = args[0]
         two_n, umax, smax, smin = (r[1] for r in results)
-        if umax + 1 != two_n or smax * 2 + 1 != umax or smin != -(smax + 1):
+        # The row relations alone are not enough: a coordinated
+        # tamper of all four rows (e.g. 10, 9, 4, -5 for bits(128))
+        # satisfies every relation between rows. Check each row
+        # directly against the input n.
+        if (two_n != 1 << n or umax != (1 << n) - 1
+                or smax != (1 << (n - 1)) - 1 or smin != -(1 << (n - 1))
+                or umax + 1 != two_n or smax * 2 + 1 != umax
+                or smin != -(smax + 1)):
             _verify_fail("bits identities do not hold")
-        return "identities: unsigned max + 1 = 2^N; signed max + 1 = 2^(N-1)"
+        return ("2^N, unsigned/signed max/min checked directly "
+                "against n; identities hold")
 
     if name == "pow":
         base, exp = args
@@ -1777,9 +1800,16 @@ def verify_command(name, args, results):
 
     if name == "frombase":
         s, b = args
-        if _to_base(v, b).upper() != s.upper():
+        # Compare numerically, not as strings: a valid input with
+        # leading zeros ("00ff") converts to the same value, but
+        # _to_base returns the canonical form ("FF"), so a string
+        # comparison used to reject correct results. Both directions
+        # are checked: the input string must parse to v (this is
+        # what catches a tampered value), and v must round-trip
+        # through _to_base (this cross-checks the converter).
+        if int(s, b) != v or int(_to_base(v, b), b) != v:
             _verify_fail("frombase round-trip mismatch")
-        return "round-trip via tobase agrees"
+        return "input parses to the value; numeric round-trip via tobase agrees"
 
     if name == "catalan":
         n = args[0]
@@ -1949,6 +1979,14 @@ def verify_command(name, args, results):
 
     if name == "legendre":
         a, p = args
+        if p == 2:
+            # _jacobi requires an odd modulus, so it cannot cross-check
+            # p = 2. Use the documented convention instead: _legendre
+            # reduces a mod p first, so it is 0 when a is even and 1
+            # when a is odd.
+            if v != (0 if a % 2 == 0 else 1):
+                _verify_fail("legendre(a,2) must be 0 if a even, 1 if a odd")
+            return "p=2 convention: 0 if a even, 1 if a odd"
         if _jacobi(a, p) != v:
             _verify_fail("legendre disagrees with the Jacobi symbol")
         return "agrees with the Jacobi symbol (independent algorithm)"
@@ -2063,21 +2101,29 @@ def verify_command(name, args, results):
                         "agrees; exact re-evaluation agrees")
             return "result mod 97/89/101 via modular re-evaluation agrees"
         # The modular check cannot cover this expression (e.g. a huge
-        # exponent): fall back to an exact re-evaluation with the same
-        # evaluator and compare residues, so every expr result still
-        # carries a verified row naming its check.
+        # exponent): fall back to a re-evaluation with the SAME
+        # evaluator as the computation. That is not an independent
+        # check — it cannot catch a bug in the evaluator itself — and
+        # in default mode only the residues are compared, so a
+        # mod-product tamper (+871933) passes here. Say so plainly:
+        # --verify compares the full value; default mode is partial.
         try:
             exact = eval_node(tree)
         except ValueError:
             return ("unverified: expression could not be re-evaluated "
                     "for checking")
-        if CFG_VERIFY_EXTRA and exact != v:
-            _verify_fail("expr exact re-evaluation mismatch")
+        if CFG_VERIFY_EXTRA:
+            if exact != v:
+                _verify_fail("expr exact re-evaluation mismatch")
+            return ("exact re-evaluation agrees (full value, same "
+                    "evaluator; modular check does not cover this "
+                    "expression)")
         for m in (97, 89, 101):
             if v % m != exact % m:
-                _verify_fail(f"expr mod {m} (exact re-evaluation) mismatch")
-        return ("result mod 97/89/101 via exact re-evaluation agrees "
-                "(modular check does not cover this expression)")
+                _verify_fail(f"expr mod {m} (same-evaluator re-evaluation) mismatch")
+        return ("result mod 97/89/101 via same-evaluator re-evaluation "
+                "agrees (partial check only; modular check does not "
+                "cover this expression)")
 
     if name == "frac":
         num, den = args
@@ -2117,7 +2163,8 @@ def verify_command(name, args, results):
         # to prec, must agree exactly. The d² check above uses a
         # 10^-(prec-2) tolerance, so a 1-ulp (last-digit) tamper slips
         # through it; an exact recomputation catches it.
-        if _dec_round(_sqrt_newton(_decimal_from_text(n), prec), prec) != d:
+        if _dec_round(_sqrt_newton(_decimal_from_text(n), prec + 10),
+                       prec) != d:
             _verify_fail("dsqrt Newton recomputation (prec+10) mismatch")
         _check_digits_row(results, CFG_PREC, "dsqrt")
         return ("d² agrees with n to prec digits; Newton recomputation "
@@ -2240,9 +2287,13 @@ def _computed(name):
                                 raise
                             results = None
                         except (IndexError, TypeError, KeyError,
-                                AttributeError):
+                                AttributeError, DecimalException):
                             # Structurally broken entry: discard and
-                            # recompute instead of crashing.
+                            # recompute instead of crashing. Decimal
+                            # arithmetic errors (e.g. InvalidOperation
+                            # from a non-finite cached value) belong
+                            # here too; a mathematical "verification
+                            # failed:" ValueError still raises above.
                             results = None
                         if results is not None:
                             if method is not None:

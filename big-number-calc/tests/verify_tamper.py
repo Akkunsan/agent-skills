@@ -183,6 +183,12 @@ check_caught("bits umax+1", "bits", (128,), mut(r, 1, lambda v: v + 1))
 check_caught("bits smax+1", "bits", (128,), mut(r, 2, lambda v: v + 1))
 check_caught("bits smin+1", "bits", (128,), mut(r, 3, lambda v: v + 1))
 check_caught("bits 2^N+1", "bits", (128,), mut(r, 0, lambda v: v + 1))
+# [v1.2.7] All four rows corrupted together to a self-consistent but
+# wrong set (10, 9, 4, -5): the old verifier only checked relations
+# between rows and passed this. Each row is now checked against n.
+check_caught("bits all 4 rows coordinated", "bits", (128,),
+             [("2^N", 10), ("unsigned max (2^128 - 1)", 9),
+              ("signed max (2^127 - 1)", 4), ("signed min (-2^127)", -5)])
 
 # pow: mod 97/89 spot check + digit estimate
 r = raw("pow", 2, 100)
@@ -247,6 +253,20 @@ with flags(CFG_VERIFY_EXTRA=True):
     check_caught("comb +8633 (--verify)", "comb", (100, 50),
                  mut(r, 0, lambda v: v + 8633))
 
+# [v1.2.7] --verify full recomputation caps: comb's factorial-ratio
+# recomputation applies only for n <= 10000. At the cap it catches
+# the mod-product tamper; just above it, even --verify cannot.
+_r = raw("comb", 10000, 5000)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("comb(10000,5000) +8633 (--verify, at cap)", "comb",
+                 (10000, 5000), mut(_r, 0, lambda v: v + 8633))
+_r = raw("comb", 10001, 5000)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_gap("comb(10001,5000) +8633 (--verify, above cap)", "comb",
+              (10001, 5000), mut(_r, 0, lambda v: v + 8633),
+              "n > 10000: --verify factorial-ratio recomputation "
+              "does not apply; only the mod 97/89 spot check runs")
+
 # perm: P(n,k) mod 1009/101 via direct product
 r = raw("perm", 100, 5)
 check_caught("perm +1", "perm", (100, 5), mut(r, 0, lambda v: v + 1))
@@ -264,6 +284,20 @@ check_gap("perm +1009*101 (always-on gap)", "perm", (100, 5),
 with flags(CFG_VERIFY_EXTRA=True):
     check_caught("perm +1009*101 (--verify)", "perm", (100, 5),
                  mut(r, 0, lambda v: v + 1009 * 101))
+
+# [v1.2.7] --verify full recomputation caps: perm's falling-product
+# recomputation applies only for k <= 1000. At the cap it catches
+# the mod-product tamper; just above it, even --verify cannot.
+_r = raw("perm", 1000, 1000)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("perm k=1000 +1009*101 (--verify, at cap)", "perm",
+                 (1000, 1000), mut(_r, 0, lambda v: v + 1009 * 101))
+_r = raw("perm", 1100, 1001)
+with flags(CFG_VERIFY_EXTRA=True):
+    check_gap("perm k=1001 +1009*101 (--verify, above cap)", "perm",
+              (1100, 1001), mut(_r, 0, lambda v: v + 1009 * 101),
+              "k > 1000: --verify falling-product recomputation "
+              "does not apply; only the mod 1009/101 spot check runs")
 
 # gcd: divides both inputs, cofactors coprime (exact)
 r = raw("gcd", 12, 18)
@@ -618,6 +652,16 @@ check_caught("expr fib(10)+1 +1", "expr", ("fib(10)+1",),
 r = raw("expr", "(2^(10^7))//3")
 check_caught("expr (2^(10^7))//3 +1 (exact fallback)", "expr",
              ("(2^(10^7))//3",), mut(r, 0, lambda v: v + 1))
+# [v1.2.7] The fallback re-uses the same evaluator and compares only
+# residues in default mode, so a mod-product tamper passes there: a
+# known gap by design, caught only by the --verify full-value check.
+check_gap("expr (2^(10^7))//3 +871933 (fallback, always-on gap)",
+          "expr", ("(2^(10^7))//3",), mut(r, 0, lambda v: v + 871933),
+          "same-evaluator fallback compares residues only in default "
+          "mode; +871933 preserves all three residues")
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("expr (2^(10^7))//3 +871933 (--verify)", "expr",
+                 ("(2^(10^7))//3",), mut(r, 0, lambda v: v + 871933))
 
 # frac / rationals: value x den == num, reduced; digits row too
 r = raw("frac", 12, 18)
@@ -728,6 +772,35 @@ _cache_corrupt_case("cache extra-row recomputes", "gcd", (12, 18),
                                  ["extra", "int", "0"]]},
                     6)
 
+# [v1.2.7] Non-finite Decimal cache values (NaN / Infinity) parse as
+# Decimals, so the old shape check accepted them; the cached value
+# then crashed the computation with decimal.InvalidOperation instead
+# of being discarded and recomputed.
+_SQRT2_50 = Decimal("1.4142135623730950488016887242096980785696718753769")
+_cache_corrupt_case("cache dsqrt NaN recomputes", "dsqrt", (2,),
+                    {"version": _ver,
+                     "results": [["value", "dec", "NaN"],
+                                 ["digits", "int", "50"]]},
+                    _SQRT2_50)
+_cache_corrupt_case("cache pi Infinity recomputes", "pi", (),
+                    {"version": _ver,
+                     "results": [["value", "dec", "Infinity"],
+                                 ["digits", "int", "50"]]},
+                    Decimal("3.1415926535897932384626433832795028841971693993751"))
+_cache_corrupt_case("cache e -Infinity recomputes", "e", (),
+                    {"version": _ver,
+                     "results": [["value", "dec", "-Infinity"],
+                                 ["digits", "int", "50"]]},
+                    Decimal("2.7182818284590452353602874713526624977572470937000"))
+# A finite but overflowing Decimal passes the shape check, then the
+# verification itself raises a decimal arithmetic error: that must
+# also discard and recompute, not crash.
+_cache_corrupt_case("cache dsqrt overflow-value recomputes", "dsqrt", (2,),
+                    {"version": _ver,
+                     "results": [["value", "dec", "1E+999999999"],
+                                 ["digits", "int", "50"]]},
+                    _SQRT2_50)
+
 print(f"\n==== {PASS} passed, {FAIL} failed ====")
 print(f"BREAKDOWN: {CAUGHT} tamper catches, {len(GAPS)} known gaps, "
       f"{SKIPPED} design skips, {len(REGRESSION)} regression checks")
@@ -741,7 +814,7 @@ if FAILURES:
         print(f" - {f}")
 # Pin the expected total: a test deleted by accident must fail loudly
 # instead of silently passing with fewer checks.
-EXPECTED_TOTAL = 177
+EXPECTED_TOTAL = 188
 if PASS + FAIL != EXPECTED_TOTAL:
     print(f"FAIL: expected {EXPECTED_TOTAL} checks, "
           f"ran {PASS + FAIL}")

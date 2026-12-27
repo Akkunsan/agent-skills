@@ -149,6 +149,12 @@ check("digits 2^1000000", ["digits(2^1000000)"], ["301030"])
 check("digitsum", ["digitsum(12345)"], ["15", "digital root", "6"])
 check("tobase", ["tobase(255,16)"], ["FF"])
 check("frombase", ['frombase("ff",16)'], ["255"])
+# [v1.2.7] Leading zeros are valid input: the verifier compares
+# numerically now, so "00ff" must convert to 255 instead of failing
+# the round-trip check against the canonical "FF".
+check("frombase 00ff", ['frombase("00ff",16)'], ["value: 255"])
+check("frombase 0000", ['frombase("0000",16)'], ["value: 0"])
+check("frombase 000101 base2", ['frombase("000101",2)'], ["value: 5"])
 check("catalan 10", ["catalan(10)"], ["16796"])
 check("bernoulli 12", ["bernoulli(12)"], ["-691/2730"])
 check("faulhaber", ["faulhaber(10,3)"], ["3025"])
@@ -160,7 +166,19 @@ check("harmonic 10", ["harmonic(10)"], ["7381/2520"])
 check("mobius 30", ["mobius(30)"], ["-1"])
 check("primorial 10", ["primorial(10)"], ["210"])
 check("legendre", ["legendre(2,7)"], ["value: 1"])
+# [v1.2.7] p=2 uses the documented convention (0 if a even, 1 if a
+# odd); the verifier used to route through _jacobi and fail on it.
+check("legendre(1,2)", ["legendre(1,2)"], ["value: 1"])
+check("legendre(2,2)", ["legendre(2,2)"], ["value: 0"])
+check("legendre(3,2)", ["legendre(3,2)"], ["value: 1"])
 check("jacobi", ["jacobi(2,15)"], ["value: 1"])
+# [v1.2.7] dsqrt at high precision: the Newton recomputation used to
+# run only 8 fixed iterations (~197 digits), so prec 200 and 1000
+# failed verification. It now iterates to convergence at prec+10.
+check("dsqrt prec 200", ["--prec", "200", "dsqrt", "2"],
+      ["verified:", "1.41421356237309504880168872420969807856"])
+check("dsqrt prec 1000", ["--prec", "1000", "dsqrt", "2"],
+      ["verified:", "1.41421356237309504880168872420969807856"])
 check("pell 61", ["pell(61)"], ["1766319049", "226153980"])
 check("tonelli 2,7", ["tonelli(2,7)"], ["value: 3"])
 check("lucas", ["lucas(1000,500,7)"], ["value: 4"])
@@ -234,7 +252,7 @@ if FAILURES:
         print(" -", f)
 # Pin the expected total: a test deleted by accident must fail loudly
 # instead of silently passing with fewer checks.
-EXPECTED_TOTAL = 113
+EXPECTED_TOTAL = 121
 if PASS + FAIL != EXPECTED_TOTAL:
     print(f"FAIL: expected {EXPECTED_TOTAL} checks, "
           f"ran {PASS + FAIL}")
