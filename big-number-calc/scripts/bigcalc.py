@@ -84,7 +84,7 @@ import time
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 
-__version__ = "1.2.5"
+__version__ = "1.2.6"
 
 # --- configuration (flags override env vars override these defaults) ---
 DEFAULT_TIMEOUT = 300.0      # seconds of wall clock per run
@@ -589,6 +589,115 @@ def _results_entry_valid(entry):
         elif kind != "str":
             return False
     return True
+
+
+def _expected_cache_labels(name, args):
+    """Expected core-result row labels for a cached command, or None
+    when the command is unknown. Labels are computed from the
+    arguments exactly as the cmd_* functions build them, so a cache
+    entry whose rows were truncated, extended, or relabelled does not
+    match even when every value still parses."""
+    if name == "bits":
+        n = args[0]
+        return ["2^N", f"unsigned max (2^{n} - 1)",
+                f"signed max (2^{n - 1} - 1)",
+                f"signed min (-2^{n - 1})"]
+    if name == "pow":
+        return [f"{args[0]}^{args[1]}"]
+    if name == "fact":
+        return [f"{args[0]}!"]
+    if name == "comb":
+        return [f"C({args[0]}, {args[1]})"]
+    if name == "perm":
+        return [f"P({args[0]}, {args[1]})"]
+    if name == "gcd":
+        return [f"gcd({args[0]}, {args[1]})"]
+    if name == "lcm":
+        return [f"lcm({args[0]}, {args[1]})"]
+    if name == "modpow":
+        return [f"{args[0]}^{args[1]} mod {args[2]}"]
+    if name == "isprime":
+        return ["result", "method"]
+    if name == "trail0":
+        return [f"trailing zeros of {args[0]}!"]
+    if name == "bitlen":
+        return ["bit length", "bytes", "fits in"]
+    if name == "factor":
+        return ["factorization", "divisors", "divisor sum", "phi"]
+    if name == "phi":
+        return [f"phi({args[0]})"]
+    if name == "isqrt":
+        return ["sqrt", "exact"]
+    if name == "icbrt":
+        return ["cbrt", "exact"]
+    if name == "fib":
+        return [f"fib({args[0]})"]
+    if name == "modinv":
+        return [f"{args[0]}^-1 mod {args[1]}"]
+    if name == "egcd":
+        return ["gcd", "x", "y"]
+    if name == "digits":
+        return ["digits"]
+    if name == "digitsum":
+        return ["digit sum", "digital root"]
+    if name == "tobase":
+        return [f"{args[0]} in base {args[1]}"]
+    if name == "frombase":
+        return [f"{args[0]} (base {args[1]})"]
+    if name == "catalan":
+        return [f"Catalan({args[0]})"]
+    if name == "bernoulli":
+        return [f"B_{args[0]}"]
+    if name == "faulhaber":
+        return [f"sum k^{args[1]} k=1..{args[0]}"]
+    if name == "stirling2":
+        return [f"S({args[0]}, {args[1]})"]
+    if name == "stirling1":
+        return [f"s({args[0]}, {args[1]})"]
+    if name == "partition":
+        return [f"p({args[0]})"]
+    if name == "bell":
+        return [f"Bell({args[0]})"]
+    if name == "harmonic":
+        return [f"H_{args[0]}"]
+    if name == "mobius":
+        return [f"mu({args[0]})"]
+    if name == "primorial":
+        return [f"{args[0]}#"]
+    if name == "legendre":
+        return [f"({args[0]}/{args[1]})"]
+    if name == "jacobi":
+        return [f"({args[0]}/{args[1]})"]
+    if name == "pell":
+        return ["x", "y"]
+    if name == "tonelli":
+        return [f"x^2 = {args[0]} (mod {args[1]})"]
+    if name == "lucas":
+        return [f"C({args[0]}, {args[1]}) mod {args[2]}"]
+    if name == "carmichael":
+        return [f"lambda({args[0]})"]
+    if name == "expr":
+        return [args[0]]
+    if name in ("frac", "radd", "rsub", "rmul", "rdiv",
+                "dsqrt", "pi", "e", "dexp", "dln"):
+        return ["value", "digits"]
+    return None
+
+
+def _cache_entry_shape_valid(name, args, entry):
+    """True when a cached result entry is well-formed for this
+    command: the generic triple-shape check passes AND the row count
+    and row labels match the command's expected rows. A mismatch is
+    a corrupt entry to discard (recompute), never a computation
+    failure. (A pell x/y label swap is already caught positionally
+    by the equation check; the shape check's job is the truncated
+    or relabelled rows that used to crash verify_command.)"""
+    if not _results_entry_valid(entry):
+        return False
+    expected = _expected_cache_labels(name, args)
+    if expected is None:
+        return True
+    return [item[0] for item in entry["results"]] == expected
 
 
 
@@ -1333,14 +1442,22 @@ def verify_command(name, args, results):
 
     if name == "pow":
         base, exp = args
-        if abs(base) > 1 and exp > 0:
-            for p in (97, 89, 101):
-                if v % p != pow(base, exp, p):
-                    _verify_fail(f"pow mod {p} mismatch")
-            est = int(exp * math.log10(abs(base))) + 1
-            if abs(est - len(str(abs(v)))) > 1:
-                _verify_fail("pow digit-count estimate mismatch")
-        if CFG_VERIFY_EXTRA and abs(base) > 1 and exp > 0:
+        if abs(base) <= 1 or exp == 0:
+            # Edge cases (base 0, 1, -1, or exp 0): the result is
+            # tiny, so verify it exactly against an independent
+            # binary exponentiation. These inputs used to skip
+            # verification entirely (the mod/digit checks below only
+            # ran for abs(base) > 1 and exp > 0).
+            if _binpow(base, exp) != v:
+                _verify_fail("pow exact recomputation mismatch")
+            return "exact binary-exponentiation recomputation agrees"
+        for p in (97, 89, 101):
+            if v % p != pow(base, exp, p):
+                _verify_fail(f"pow mod {p} mismatch")
+        est = int(exp * math.log10(abs(base))) + 1
+        if abs(est - len(str(abs(v)))) > 1:
+            _verify_fail("pow digit-count estimate mismatch")
+        if CFG_VERIFY_EXTRA:
             if _binpow(base, exp) != v:
                 _verify_fail("pow binary-exponentiation recomputation mismatch")
             return ("digit estimate + mod 97/89/101 spot check; "
@@ -1430,9 +1547,13 @@ def verify_command(name, args, results):
         if a == 0 or b == 0:
             if v != 0:
                 _verify_fail("lcm with a zero input must be 0")
-        elif v % a or v % b or v != a * b // math.gcd(a, b):
-            _verify_fail("lcm divisibility / a*b/gcd mismatch")
-        return "divisible by both; equals a*b/gcd"
+        # math.lcm is non-negative for any signs of a and b, so the
+        # identity needs |a*b|/gcd, not a*b/gcd (the latter is
+        # negative when exactly one input is negative, and used to
+        # reject the correct result, e.g. lcm(-12, 18) = 36).
+        elif v % a or v % b or v != abs(a * b) // math.gcd(a, b):
+            _verify_fail("lcm divisibility / |a*b|/gcd mismatch")
+        return "divisible by both; equals |a*b|/gcd"
 
     if name == "modpow":
         base, exp, mod = args
@@ -1605,7 +1726,13 @@ def verify_command(name, args, results):
         g, x, y = (r[1] for r in results)
         if a * x + b * y != g or g < 0:
             _verify_fail("egcd Ax + By != gcd")
-        return "Ax + By = gcd"
+        # Bezout alone does not prove minimality: any multiple of
+        # the true gcd also satisfies Ax + By = g (e.g. g=12, x=1,
+        # y=0 for a=12, b=18, whose true gcd is 6). Require the
+        # minimal gcd itself.
+        if g != math.gcd(a, b):
+            _verify_fail("egcd gcd is not the minimal gcd")
+        return "Ax + By = gcd; g is the minimal gcd"
 
     if name == "digits":
         text = args[0]
@@ -2089,7 +2216,8 @@ def _computed(name):
             if not CFG_NO_CACHE:
                 key = _cache_key("result", name, args, CFG_PREC)
                 hit = _cache_get(key)
-                if hit is not None and _results_entry_valid(hit):
+                if hit is not None and _cache_entry_shape_valid(
+                        name, args, hit):
                     # A corrupt entry is discarded and recomputed;
                     # the conversion is guarded so a cache failure
                     # can never propagate as a computation failure.
@@ -2100,10 +2228,26 @@ def _computed(name):
                     except (ValueError, TypeError, KeyError):
                         results = None
                     if results is not None:
-                        method = verify_command(name, args, results)
-                        if method is not None:
-                            results = results + [("verified", method)]
-                        return results
+                        try:
+                            method = verify_command(name, args, results)
+                        except ValueError as e:
+                            # A mathematical verification failure
+                            # ("verification failed: ...") keeps
+                            # raising; any other ValueError is
+                            # structural (e.g. unpacking a short
+                            # row) and the entry is discarded.
+                            if str(e).startswith("verification failed:"):
+                                raise
+                            results = None
+                        except (IndexError, TypeError, KeyError,
+                                AttributeError):
+                            # Structurally broken entry: discard and
+                            # recompute instead of crashing.
+                            results = None
+                        if results is not None:
+                            if method is not None:
+                                results = results + [("verified", method)]
+                            return results
             results = fn(*args, **kwargs)
             method = verify_command(name, args, results)
             if method is not None:

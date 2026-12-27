@@ -69,7 +69,7 @@ it "looks obvious":
 No subcommand needed. Pass the input as-is and it is routed to the right calculation.
 
 ```bash
-python3 <skill-dir>/scripts/bigcalc.py <input>
+python3 ~/workspace/custom-skills/big-number-calc/scripts/bigcalc.py <input>
 ```
 
 - `128` — ranges of 128-bit integers
@@ -156,7 +156,7 @@ Numeric arguments can be expressions too (e.g. `factor 2^64-1`, `isqrt 10^100`, 
 
 - `--full` — print very long values in full.
 - `--out <file>` — save the exact full value(s) to a file.
-- `--verify` — also run the expensive full re-computation checks (product-tree recomputation for `fact`, matrix exponentiation for `fib`, binary exponentiation for `pow`, factorial-ratio for `comb` when n ≤ 10000). Off by default; the cheap always-on checks still run.
+- `--verify` — also run the expensive full re-computation checks (product-tree recomputation for `fact`, matrix exponentiation for `fib`, binary exponentiation for `pow`, factorial-ratio for `comb` when n ≤ 10000, and the matching exact recomputations for `perm`, `catalan`, `stirling2`/`stirling1`, `partition`, `bell`, `primorial`, and `expr`). Off by default; the cheap always-on checks still run.
 - `--stats` — append `elapsed` (wall-clock seconds) and `peak memory` (MiB, largest single process — not the sum of all processes) rows to the output.
 - `--timeout <seconds>` — wall-clock limit per run (default 300; env `BIGCALC_TIMEOUT`). A run that exceeds it fails with `time limit exceeded`.
 - `--max-digits <N>` — cap on the digit count of any computed integer result (default 10,000,000; env `BIGCALC_MAX_DIGITS`). Estimated digit counts are checked before computing where feasible, so an over-cap request fails fast without computing.
@@ -173,12 +173,12 @@ Every result carries a `verified:` row naming the independent check that was run
 | Command | Always-on check | `--verify` extra |
 | --- | --- | --- |
 | `bits` | identities: unsigned max + 1 = 2^N; signed max + 1 = 2^(N-1) | — |
-| `pow` | digit-count estimate + result mod 97/89/101 | independent binary exponentiation recomputation |
+| `pow` | digit-count estimate + result mod 97/89/101 (partial spot check); base 0/1/−1 or exp 0 verified exactly | independent binary exponentiation recomputation |
 | `fact` | digit count via lgamma; trailing zeros via Legendre's formula; n! mod 97/89 | product-tree recomputation |
 | `comb` | C(n,k) mod 97/89 via Lucas' theorem | factorial-ratio recomputation (n ≤ 10000) |
 | `perm` | P(n,k) mod 1009/101 via direct product | falling-product recomputation (k ≤ 1000) |
 | `gcd` | divides both inputs; cofactors coprime; non-negative | — |
-| `lcm` | divisible by both; equals a·b/gcd | — |
+| `lcm` | divisible by both; equals \|a·b\|/gcd (non-negative for any signs) | — |
 | `modpow` | independent binary exponentiation | — |
 | `isprime` | Baillie-PSW cross-check (strong Miller-Rabin base 2 + strong Lucas) | — |
 | `trail0` | (n − s₅(n))/4, an independent form of Legendre's formula | — |
@@ -188,7 +188,7 @@ Every result carries a `verified:` row naming the independent check that was run
 | `isqrt` / `icbrt` | r² ≤ n < (r+1)² / r³ ≤ n < (r+1)³ | — |
 | `fib` | F(n) mod 97/89/101/103 via matrix exponentiation + Cassini's identity F(n+1)·F(n−1) − F(n)² = (−1)^n (from the cached pair when available) | matrix-exponentiation recomputation |
 | `modinv` | a·inv ≡ 1 (mod m) | — |
-| `egcd` | Ax + By = gcd | — |
+| `egcd` | Ax + By = gcd; g is the minimal gcd (equals math.gcd) | — |
 | `digits` | logarithmic estimate + consistency with bit-length bounds; exact recount when the value is small enough | — |
 | `digitsum` | exact digit sum agrees; digital root agrees | — |
 | `tobase` / `frombase` | round-trip through the other direction | — |
@@ -217,8 +217,12 @@ Every result carries a `verified:` row naming the independent check that was run
 When no check applies (e.g. a check would need the full value materialized, or the table is too large), the row says `skipped: ...` and names the reason. The shared factorization used by `factor`/`phi`/`mobius`/`carmichael` is itself verified at the source (product equals N, every factor prime — checked with Miller-Rabin (13 bases) + Baillie-PSW, the same standard as `factor` itself) before it is used or cached.
 ### Guarantee scope — what is proven, what is probable
 
-- **Primality**: Miller-Rabin with 13 bases (2–41) is deterministic below 3,317,044,064,679,887,385,961,981 (≈3.3×10²⁴). Above that it is a strong probable-prime test, cross-checked by Baillie-PSW (no known counterexamples, but not a proof). Factors of `factor` results are proven prime only below the bound; above it they are probable primes that passed both tests. No primality proof (e.g. an ECPP certificate) is implemented.
-- **Everything else** in the table is exact integer arithmetic: a check that passes means the result satisfies the stated identity exactly (factors multiply to N, a·inv ≡ 1 mod m, x² − Dy² = 1).
+The `verified:` row does not mean the same thing for every command. Four strengths:
+
+- **Strict verification**: a passing check proves the result is correct — either an independent full recomputation (every `--verify` extra in the table) or a mathematically sufficient condition. Strict always-on checks include `gcd` (divides both, coprime cofactors, non-negative), `lcm` (divisible by both, equals \|a·b\|/gcd), `egcd` (Ax + By = gcd and g is the minimal gcd), `modpow` (independent binary exponentiation), `isqrt`/`icbrt` (bracketing), `digitsum` (exact digit sum), `tobase`/`frombase` (round-trip), `trail0`, `bitlen`, `bits`, `factor` (factors multiply to N and every factor is prime), `phi`/`mobius`/`carmichael` (recomputed from the verified factorization), `pell` (x² − Dy² = 1 plus minimality), `tonelli` (x² ≡ n (mod p), smallest root; Euler criterion for "no solution"), `modinv` (a·inv ≡ 1 mod m), `lucas` (direct binomial, or the p-adic factorial method), and the fraction/decimal checks (`frac`, `radd`/`rsub`/`rmul`/`rdiv`, `dsqrt`, `pi`, `e`, `dexp`, `dln` — recomputed at prec+10 and rounded back exactly).
+- **Partial verification (default mode)**: multi-residue / necessary-condition spot checks. A passing check makes an error unlikely but does **not** prove exactness: `pow`, `comb`, `perm`, `fact` (digit count + trailing zeros + two residues), `fib` (four residues + Cassini's identity), `catalan`, `stirling2`/`stirling1`, `partition`, `bell`, `primorial`, and `expr` (modular re-evaluation). Adding a multiple of the product of the checked moduli passes these checks (e.g. +871933 = 97·89·101 for `pow`); run with `--verify` for the exact recomputation that catches them. `bernoulli`'s numerator check reuses the same Akiyama–Tanigawa family for the lower terms, so it is strong but not fully algorithm-independent.
+- **Probabilistic**: **Primality** — Miller-Rabin with 13 bases (2–41) is deterministic below 3,317,044,064,679,887,385,961,981 (≈3.3×10²⁴). Above that it is a strong probable-prime test, cross-checked by Baillie-PSW (no known counterexamples, but not a proof). Factors of `factor` results are proven prime only below the bound; above it they are probable primes that passed both tests. No primality proof (e.g. an ECPP certificate) is implemented. `tonelli` and `legendre` judge the primality of their modulus with `_is_prime` (13-base Miller-Rabin) only — deterministic below the same bound, probable-prime above; a composite modulus above the bound that passes would be treated as prime.
+- **Skipped**: when no check applies (e.g. a check would need the full value materialized, or the table is too large), the row says `skipped: ...` and names the reason.
 - **Decimals** are correctly rounded to the requested significant digits (10 guard digits); `pi` is cross-checked against Machin's formula.
 
 
@@ -271,7 +275,7 @@ Parts of a result that are not needed are never computed.
 
 Repeated work is reused, never recomputed.
 
-- **Disk cache** (default `~/.cache/bigcalc`, or `BIGCALC_CACHE_DIR`): results are cached keyed by command + arguments + precision + script version. Re-running the same command returns the cached result. `--no-cache` disables it; `--clear-cache` deletes all cached results. Entries from an older script version never match. Only results that passed verification are stored, and a cached result is re-verified before use. A corrupt cache entry (missing keys, wrong types, unparseable values — in the result cache, the factor-group cache, or the Fibonacci-pair cache) is discarded and the result recomputed; a cache failure never fails the computation. Results over ~1,000,000 digits are not cached: serializing and re-parsing them costs more than recomputing.
+- **Disk cache** (default `~/.cache/bigcalc`, or `BIGCALC_CACHE_DIR`): results are cached keyed by command + arguments + precision + script version. Re-running the same command returns the cached result. `--no-cache` disables it; `--clear-cache` deletes all cached results. Entries from an older script version never match. Only results that passed verification are stored, and a cached result is re-verified before use. A corrupt cache entry (missing keys, wrong types, unparseable values — in the result cache, the factor-group cache, or the Fibonacci-pair cache) is discarded and the result recomputed; a cache failure never fails the computation. On a cache hit the entry is also checked structurally first: its row count and row labels must match the command's expected rows, and a structural failure while re-verifying it (IndexError, TypeError, KeyError, or a non-verification ValueError) discards the entry and recomputes instead of crashing. A cached entry that is well-formed but mathematically wrong still fails verification and raises, as a fresh computation would. Results over ~1,000,000 digits are not cached: serializing and re-parsing them costs more than recomputing.
 - **Shared factorization**: `factor(360)` caches the factorization, so a later `phi(360)`, `mobius(360)`, or `carmichael(360)` reuses it instead of factoring again.
 - **Fibonacci pairs**: `fib(n)` caches the (F(n), F(n+1)) pair, so `fib(n+1)` reuses the previous result.
 
@@ -293,4 +297,4 @@ There is no mathematical limit on digit count (Python arbitrary precision). The 
 
 ## Tests
 
-`tests/verify_bigcalc.py` (97 checks), `tests/verify_new_features.py` (85 checks), and `tests/verify_tamper.py` (156 checks) run the documented examples, the newer features, and systematic intentional-corruption tests against the script — 338 checks in total. `verify_tamper.py` corrupts one result field per command and asserts the verifier catches it; of its 156 checks, 136 actually catch a tamper, 6 confirm design skips, and 14 confirm fixed regressions (a computation that used to crash now succeeds, a corrupt cache is discarded and recomputed, or a parser edge case is handled). No known gaps remain: every tamper the suite tries is now caught. Cases the verifier legitimately cannot catch would be recorded in its output as known gaps with the reason, never forced to pass. Run them from the skill directory as `python3 tests/verify_bigcalc.py scripts/bigcalc.py`.
+`tests/verify_bigcalc.py` (113 checks), `tests/verify_new_features.py` (85 checks), and `tests/verify_tamper.py` (177 checks) run the documented examples, the newer features, and systematic intentional-corruption tests against the script — 375 checks in total (v1.2.6). `verify_tamper.py` corrupts one result field per command and asserts the verifier catches it; of its 177 checks, 148 actually catch a tamper, 6 confirm design skips, and 19 confirm fixed regressions (a computation that used to crash now succeeds, a corrupt cache is discarded and recomputed, or a parser edge case is handled). Four known gaps remain by design, recorded with `check_gap` and never forced to pass: in the default (non-`--verify`) mode the multi-residue spot checks cannot catch a tamper that adds a multiple of the product of the checked moduli — `pow` +871933, `fact` +8633·10²⁴, `comb` +8633, `perm` +1009·101 — and each of them is caught by the `--verify` full recomputation. Each test file pins its expected total check count, so a deleted test fails loudly instead of silently passing with fewer checks. Run them from the skill directory as `python3 tests/verify_bigcalc.py scripts/bigcalc.py`.

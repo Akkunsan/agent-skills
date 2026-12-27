@@ -192,6 +192,25 @@ with flags(CFG_VERIFY_EXTRA=True):
     check_caught("pow +8633 (--verify)", "pow", (2, 100),
                  mut(r, 0, lambda v: v + 8633))
 
+# [v1.2.6] A tamper by the product of all three moduli (97*89*101 =
+# 871933) preserves every residue and the digit count, so the
+# always-on check cannot catch it: a known gap by design, caught
+# only by the --verify full recomputation.
+check_gap("pow +871933 (97*89*101, always-on gap)", "pow", (2, 100),
+          mut(r, 0, lambda v: v + 871933),
+          "multi-residue spot check only; +871933 preserves all three "
+          "residues and the digit count")
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("pow +871933 (--verify)", "pow", (2, 100),
+                 mut(r, 0, lambda v: v + 871933))
+
+# [v1.2.6] pow edge inputs (base 0/1/-1, exp 0) used to skip
+# verification entirely; they are now verified exactly.
+for _b, _e in [(1, 100), (0, 100), (2, 0), (-1, 100), (-1, 101)]:
+    _r = raw("pow", _b, _e)
+    check_caught(f"pow({_b},{_e}) ->999", "pow", (_b, _e),
+                 mut(_r, 0, lambda v: 999))
+
 # fact: lgamma digit count + Legendre trailing zeros
 r = raw("fact", 100)
 check_caught("fact +1 [ad-hoc]", "fact", (100,), mut(r, 0, lambda v: v + 1))
@@ -199,6 +218,17 @@ check_caught("fact +10^24", "fact", (100,), mut(r, 0, lambda v: v + 10 ** 24),)
 with flags(CFG_VERIFY_EXTRA=True):
     check_caught("fact +10^24 (--verify)", "fact", (100,),
                  mut(r, 0, lambda v: v + 10 ** 24))
+
+# [v1.2.6] 8633 * 10^24 preserves the trailing-zero count (24) and
+# both residues (8633 = 97*89), so the always-on check cannot catch
+# it: a known gap by design, caught only by --verify.
+check_gap("fact +8633*10^24 (always-on gap)", "fact", (100,),
+          mut(r, 0, lambda v: v + 8633 * 10 ** 24),
+          "multi-residue spot check only; the tamper preserves the "
+          "trailing zeros and both residues")
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("fact +8633*10^24 (--verify)", "fact", (100,),
+                 mut(r, 0, lambda v: v + 8633 * 10 ** 24))
 
 # comb: C(n,k) mod 97 via Lucas
 r = raw("comb", 100, 50)
@@ -208,6 +238,15 @@ with flags(CFG_VERIFY_EXTRA=True):
     check_caught("comb +97 (--verify)", "comb", (100, 50),
                  mut(r, 0, lambda v: v + 97))
 
+# [v1.2.6] +8633 (= 97*89) preserves both residues: a known gap by
+# design in the always-on check, caught only by --verify.
+check_gap("comb +8633 (97*89, always-on gap)", "comb", (100, 50),
+          mut(r, 0, lambda v: v + 8633),
+          "multi-residue spot check only; +8633 preserves both residues")
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("comb +8633 (--verify)", "comb", (100, 50),
+                 mut(r, 0, lambda v: v + 8633))
+
 # perm: P(n,k) mod 1009/101 via direct product
 r = raw("perm", 100, 5)
 check_caught("perm +1", "perm", (100, 5), mut(r, 0, lambda v: v + 1))
@@ -215,6 +254,16 @@ check_caught("perm +1009", "perm", (100, 5), mut(r, 0, lambda v: v + 1009),)
 with flags(CFG_VERIFY_EXTRA=True):
     check_caught("perm +1009 (--verify)", "perm", (100, 5),
                  mut(r, 0, lambda v: v + 1009))
+
+# [v1.2.6] +1009*101 preserves both residues: a known gap by design
+# in the always-on check, caught only by --verify.
+check_gap("perm +1009*101 (always-on gap)", "perm", (100, 5),
+          mut(r, 0, lambda v: v + 1009 * 101),
+          "multi-residue spot check only; +1009*101 preserves both "
+          "residues")
+with flags(CFG_VERIFY_EXTRA=True):
+    check_caught("perm +1009*101 (--verify)", "perm", (100, 5),
+                 mut(r, 0, lambda v: v + 1009 * 101))
 
 # gcd: divides both inputs, cofactors coprime (exact)
 r = raw("gcd", 12, 18)
@@ -224,10 +273,22 @@ check_caught("gcd 6->3 (cofactors not coprime)", "gcd", (12, 18),
 check_caught("gcd 6->-6 (negative)", "gcd", (12, 18),
              mut(r, 0, lambda v: -6))
 
-# lcm: divisible by both, equals a*b/gcd (exact)
+# lcm: divisible by both, equals |a*b|/gcd (exact)
 r = raw("lcm", 12, 18)
 check_caught("lcm +1", "lcm", (12, 18), mut(r, 0, lambda v: v + 1))
 check_caught("lcm 36->72", "lcm", (12, 18), mut(r, 0, lambda v: 72))
+
+# [v1.2.6] Negative inputs: math.lcm is non-negative, so the
+# verifier must use |a*b|/gcd (a*b/gcd used to reject the correct
+# result 36 for lcm(-12, 18) and lcm(12, -18)).
+def _lcm_neg_ok():
+    for _a, _b in [(-12, 18), (12, -18), (-12, -18)]:
+        if raw("lcm", _a, _b)[0][1] != 36:
+            raise AssertionError(f"lcm({_a},{_b}) must be 36")
+check_ok("lcm negative inputs compute 36", _lcm_neg_ok)
+r = raw("lcm", -12, 18)
+check_caught("lcm(-12,18) 36->-36", "lcm", (-12, 18),
+             mut(r, 0, lambda v: -36))
 
 # modpow: independent binary exponentiation (exact)
 r = raw("modpow", 2, 1000000, 1000000007)
@@ -318,7 +379,7 @@ r = raw("modinv", 3, 11)
 check_caught("modinv wrong value [ad-hoc]", "modinv", (3, 11),
              mut(r, 0, lambda v: v + 1))
 
-# egcd: Ax + By == gcd (exact)
+# egcd: Ax + By == gcd AND gcd is minimal (exact)
 r = raw("egcd", 1071, 462)
 check_caught("egcd wrong x [ad-hoc]", "egcd", (1071, 462),
              mut(r, 1, lambda v: v + 1))
@@ -326,6 +387,13 @@ check_caught("egcd wrong y", "egcd", (1071, 462),
              mut(r, 2, lambda v: v + 1))
 check_caught("egcd wrong gcd", "egcd", (1071, 462),
              mut(r, 0, lambda v: v + 1))
+
+# [v1.2.6] Bezout alone does not prove minimality: g=12, x=1, y=0
+# satisfies 12*1 + 18*0 = 12, but the true gcd of 12 and 18 is 6.
+check_caught("egcd gcd 6->12 (multiple of true gcd)", "egcd", (12, 18),
+             [("gcd", 12), ("x", 1), ("y", 0)])
+check_caught("egcd gcd 6->18 (multiple of true gcd)", "egcd", (12, 18),
+             [("gcd", 18), ("x", 0), ("y", 1)])
 
 # digits: logarithmic estimate / exact recount
 r = raw("digits", "2^1000000")
@@ -634,6 +702,32 @@ _cache_corrupt_case("cache results invalid value recomputes", "comb",
                      "results": [["C(100, 50)", "int", "not-a-number"]]},
                     math.comb(100, 50))
 
+# [v1.2.6] A well-formed but incomplete cache entry (right types,
+# wrong row count / wrong labels) used to crash verify_command
+# (IndexError / ValueError) instead of recomputing.
+_cache_corrupt_case("cache factor 1-row recomputes", "factor", (360,),
+                    {"version": _ver,
+                     "results": [["factorization", "str",
+                                  "2^3 * 3^2 * 5"]]},
+                    "2^3 * 3^2 * 5")
+_cache_corrupt_case("cache bits 2-row recomputes", "bits", (128,),
+                    {"version": _ver,
+                     "results": [
+                         ["2^N", "int",
+                          "340282366920938463463374607431768211456"],
+                         ["unsigned max (2^128 - 1)", "int",
+                          "340282366920938463463374607431768211455"]]},
+                    2 ** 128)
+_cache_corrupt_case("cache label-tampered recomputes", "gcd", (12, 18),
+                    {"version": _ver,
+                     "results": [["not-gcd", "int", "6"]]},
+                    6)
+_cache_corrupt_case("cache extra-row recomputes", "gcd", (12, 18),
+                    {"version": _ver,
+                     "results": [["gcd(12, 18)", "int", "6"],
+                                 ["extra", "int", "0"]]},
+                    6)
+
 print(f"\n==== {PASS} passed, {FAIL} failed ====")
 print(f"BREAKDOWN: {CAUGHT} tamper catches, {len(GAPS)} known gaps, "
       f"{SKIPPED} design skips, {len(REGRESSION)} regression checks")
@@ -645,4 +739,11 @@ if FAILURES:
     print("FAILURES:")
     for f in FAILURES:
         print(f" - {f}")
+# Pin the expected total: a test deleted by accident must fail loudly
+# instead of silently passing with fewer checks.
+EXPECTED_TOTAL = 177
+if PASS + FAIL != EXPECTED_TOTAL:
+    print(f"FAIL: expected {EXPECTED_TOTAL} checks, "
+          f"ran {PASS + FAIL}")
+    sys.exit(1)
 sys.exit(1 if FAIL else 0)

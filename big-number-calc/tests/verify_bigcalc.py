@@ -176,6 +176,30 @@ check("partition 1000", ["partition(1000)"],
 check("bell 20", ["bell(20)"], ["51724158235372"])
 check("pell 109", ["pell(109)"], ["158070671986249", "15140424455100"])
 check("tonelli no solution", ["tonelli(3,7)"], ["no solution"])
+# [v1.2.6] Tonelli-Shanks proper path (p=13, not the p=7 shortcut)
+check("tonelli 10,13", ["tonelli(10,13)"], ["value: 6"])
+# [v1.2.6] Lucas with small moduli, not just p=7
+check("lucas p=2", ["lucas(10,2,2)"], ["value: 1"])
+check("lucas p=5", ["lucas(12,5,5)"], ["value: 2"])
+# [v1.2.6] Carmichael on powers of 2 (the special 2^e>=3 branch)
+check("carmichael 1", ["carmichael(1)"], ["value: 1"])
+check("carmichael 2", ["carmichael(2)"], ["value: 1"])
+check("carmichael 4", ["carmichael(4)"], ["value: 2"])
+check("carmichael 8", ["carmichael(8)"], ["value: 2"])
+check("carmichael 16", ["carmichael(16)"], ["value: 4"])
+# [v1.2.6] Pell with an even continued-fraction period length
+# (sqrt(13) = [3; 1,1,1,1,6], period 6)
+check("pell 13 (even period)", ["pell(13)"], ["649", "180"])
+# [v1.2.6] lcm with negative inputs must stay non-negative
+check("lcm(-12,18)", ["lcm(-12,18)"], ["value: 36"])
+check("lcm(12,-18)", ["lcm(12,-18)"], ["value: 36"])
+check("lcm(-12,-18)", ["lcm(-12,-18)"], ["value: 36"])
+# [v1.2.6] pow edge inputs are verified exactly, not skipped
+# (explicit form: pow(...) is not a smart() function call)
+check("pow 1 100", ["pow", "1", "100"], ["value: 1"])
+check("pow 0 100", ["pow", "0", "100"], ["value: 0"])
+check("pow 2 0", ["pow", "2", "0"], ["value: 1"])
+check("pow -1 100", ["pow", "-1", "100"], ["value: 1"])
 check("stirling1 s(4,2)=+11", ["stirling1(4,2)"], ["value: 11"])
 check("egcd negative fixed", ["egcd(12,-18)"],
       ["gcd:", "6"])
@@ -208,4 +232,11 @@ if FAILURES:
     print("FAILURES:")
     for f in FAILURES:
         print(" -", f)
+# Pin the expected total: a test deleted by accident must fail loudly
+# instead of silently passing with fewer checks.
+EXPECTED_TOTAL = 113
+if PASS + FAIL != EXPECTED_TOTAL:
+    print(f"FAIL: expected {EXPECTED_TOTAL} checks, "
+          f"ran {PASS + FAIL}")
+    sys.exit(1)
 sys.exit(1 if FAIL else 0)
