@@ -85,7 +85,7 @@ from decimal import (Context, Decimal, DecimalException, InvalidOperation,
                      localcontext)
 from fractions import Fraction
 
-__version__ = "1.2.7"
+__version__ = "1.2.8"
 
 # --- configuration (flags override env vars override these defaults) ---
 DEFAULT_TIMEOUT = 300.0      # seconds of wall clock per run
